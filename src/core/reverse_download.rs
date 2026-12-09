@@ -41,6 +41,7 @@ struct Entry {
 pub(crate) struct PageDownloads {
     files: Vec<Entry>,
     recent: Vec<Entry>,
+    hidden_count: usize,
     legacy_urls: Vec<String>,
 }
 
@@ -371,6 +372,16 @@ fn require_enabled() -> Result<()> {
     Ok(())
 }
 
+fn hidden_count(db: &Connection) -> Result<usize> {
+    let count: i64 = db.query_row(
+        "SELECT COUNT(DISTINCT o.size || ':' || o.hash)
+         FROM download_hidden h JOIN download_origins o ON o.rowid=h.origin",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(count.max(0) as usize)
+}
+
 pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads> {
     require_enabled()?;
     let db = download_origin::database()?;
@@ -398,9 +409,11 @@ pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads
         .into_iter()
         .map(to_entry)
         .collect();
+    let hidden_count = hidden_count(&db)?;
     Ok(PageDownloads {
         files,
         recent,
+        hidden_count,
         legacy_urls,
     })
 }
@@ -418,6 +431,16 @@ fn forget_in(db: &Connection, id: i64) -> Result<()> {
 pub(crate) fn forget(id: i64) -> Result<()> {
     require_enabled()?;
     forget_in(&download_origin::database()?, id)
+}
+
+fn restore_hidden_in(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM download_hidden", [])?;
+    Ok(())
+}
+
+pub(crate) fn restore_hidden() -> Result<()> {
+    require_enabled()?;
+    restore_hidden_in(&download_origin::database()?)
 }
 
 pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
@@ -726,8 +749,12 @@ mod tests {
         assert!(resolved[0].available);
 
         forget_in(&db, episode_id).unwrap();
+        assert_eq!(hidden_count(&db).unwrap(), 1);
         assert!(recent_available(&db, Some(&history), 10)
             .unwrap()
             .is_empty());
+        restore_hidden_in(&db).unwrap();
+        assert_eq!(hidden_count(&db).unwrap(), 0);
+        assert_eq!(recent_available(&db, Some(&history), 10).unwrap().len(), 1);
     }
 }

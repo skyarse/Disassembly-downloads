@@ -399,6 +399,47 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+fn rename_numeric_enabled() -> bool {
+    let Some(path) = dirs::config_dir().map(|dir| dir.join("downloads-triage/settings.json"))
+    else {
+        return true;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return true;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return true;
+    };
+    value
+        .get("rename_numeric_from_page")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn maybe_rename_in_place(path: &Path, title: &str) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let renamed = numeric_renamed_filename(path, title, &[])?;
+    let base = PathBuf::from(&renamed);
+    for number in 1..=1000usize {
+        let candidate_name = if number == 1 {
+            renamed.clone()
+        } else {
+            super::moves::numbered_name(&base, None, number, &[], false)
+        };
+        let candidate = parent.join(candidate_name);
+        if candidate == path {
+            return None;
+        }
+        if super::present(&candidate) {
+            continue;
+        }
+        if super::rename_noreplace(path, &candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub(crate) fn record(
     path: &Path,
     page: &str,
@@ -417,7 +458,7 @@ pub(crate) fn record(
         "{}",
         crate::i18n::text(lang, "err.origin_not_absolute")
     );
-    let path = path
+    let mut path = path
         .canonicalize()
         .with_context(|| crate::i18n::text(lang, "err.origin_moved"))?;
     let metadata = fs::symlink_metadata(&path)?;
@@ -432,7 +473,7 @@ pub(crate) fn record(
         "{}",
         crate::i18n::text(lang, "err.origin_no_url")
     );
-    let snapshot = Snapshot::read(&path)?;
+    let mut snapshot = Snapshot::read(&path)?;
     ensure!(
         snapshot.stamp == Stamp::of(&metadata) && !snapshot.directory,
         "{}",
@@ -443,6 +484,18 @@ pub(crate) fn record(
         "{}",
         crate::i18n::text(lang, "err.origins_disabled")
     );
+    let clean_title = clean_stored_title(title);
+    if !clean_title.is_empty() && rename_numeric_enabled() {
+        if let Some(renamed_path) = maybe_rename_in_place(&path, &clean_title) {
+            if let Ok(new_meta) = fs::symlink_metadata(&renamed_path) {
+                let new_stamp = Stamp::of(&new_meta);
+                if new_stamp.ino == snapshot.stamp.ino && new_stamp.size == snapshot.stamp.size {
+                    snapshot.stamp = new_stamp;
+                    path = renamed_path;
+                }
+            }
+        }
+    }
     let mut db = database()?;
     let transaction = db.transaction()?;
     let origin = save(&transaction, &snapshot, &links)?;
@@ -450,7 +503,6 @@ pub(crate) fn record(
         "INSERT OR IGNORE INTO download_locations(origin,path) VALUES(?1,?2)",
         params![origin, bytes(&path)],
     )?;
-    let clean_title = clean_stored_title(title);
     if !clean_title.is_empty() {
         transaction.execute(
             "INSERT OR REPLACE INTO download_titles(origin,title) VALUES(?1,?2)",
@@ -694,5 +746,17 @@ mod tests {
             numeric_renamed_filename(Path::new("/tmp/1080.mp4"), "Short Number", &[]),
             None
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("_1070765499.mp4");
+        let second = dir.path().join("_1070765500.mp4");
+        fs::write(&first, b"ep1").unwrap();
+        fs::write(&second, b"ep1-dup").unwrap();
+        let renamed_first = maybe_rename_in_place(&first, "Аниме — 1 серия").unwrap();
+        assert_eq!(renamed_first, dir.path().join("Аниме — 1 серия.mp4"));
+        assert!(!first.exists() && renamed_first.is_file());
+        let renamed_second = maybe_rename_in_place(&second, "Аниме — 1 серия").unwrap();
+        assert_eq!(renamed_second, dir.path().join("Аниме — 1 серия (2).mp4"));
+        assert!(!second.exists() && renamed_second.is_file());
     }
 }

@@ -181,7 +181,11 @@ test("resolves blob and same-site downloads without attaching unrelated active t
         type: "page_meta",
         url: "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html",
         title: "О моём перерождении в меч (второй сезон)",
-        episode: "6 серия",
+        episode: "7 серия",
+        episodesById: {
+            "133337474": "6 серия",
+            "133337475": "7 серия",
+        },
     }, { tab: { incognito: false } });
     await iframeRun.onCreated({ id: 7, incognito: false });
     await iframeRun.handler({ id: 7, state: { current: "complete" } });
@@ -275,6 +279,8 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
         "recent-section": element(),
         "recent-heading": element(),
         recent: element(),
+        footer: element(),
+        "restore-hidden": element(),
     };
     const openedTabs = [];
     const api = {
@@ -299,6 +305,7 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
         pageHeading: elements["page-heading"],
         recentSection: elements["recent-section"],
         recentHeading: elements["recent-heading"],
+        restoreButton: elements["restore-hidden"],
         openedTabs,
         document,
     };
@@ -366,12 +373,17 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         assert.deepEqual(ui.openedTabs, ["https://v14.vost.pw/tip/tv/4056.html"]);
         await recentRow.children[1].children[2].click();
         assert.equal(ui.recent.children.length, 0);
+        assert.equal(ui.footer.hidden, false);
+        await ui.restoreButton.click();
+        assert.equal(ui.recent.children.length, 1);
         await pageRow.children[1].children[0].click();
         assert.equal(ui.files.children.length, 0);
         assert.equal(ui.pageSection.hidden, true);
         assert.deepEqual(requests, [
             { action: "list_downloads", page },
             { action: "forget_download", id: 3 },
+            { action: "restore_hidden" },
+            { action: "list_downloads", page },
             { action: "show_download", page, id: 1 },
         ]);
     }
