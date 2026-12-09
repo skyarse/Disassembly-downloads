@@ -1,12 +1,11 @@
-use super::{bytes, Snapshot, Stamp};
+use super::{bytes, host_command, Snapshot, Stamp};
 use anyhow::{bail, ensure, Context, Result};
 use cxx_qt_lib::QUrl;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -36,20 +35,86 @@ pub(super) fn web_url(value: &str) -> String {
     }
 }
 
+fn is_tracking_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid" | "gclid" | "yclid" | "mc_cid" | "mc_eid"
+        )
+}
+
+pub(super) fn page_url(value: &str) -> String {
+    let normalized = web_url(value);
+    let base = normalized.split('#').next().unwrap_or("");
+    let Some((prefix, query)) = base.split_once('?') else {
+        return base.to_owned();
+    };
+    let kept = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+            !key.is_empty() && !is_tracking_param(key)
+        })
+        .collect::<Vec<_>>();
+    if kept.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}?{}", kept.join("&"))
+    }
+}
+
+pub(super) fn url_host(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    let host = QUrl::from(value).host_or_default().to_string();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+pub(super) fn open_readonly(state_directory: &Path) -> Option<Connection> {
+    let path = state_directory.join("download-origins.sqlite3");
+    if !crate::browser_bridge::path_exists(&path).unwrap_or(false) {
+        return None;
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = db.busy_timeout(Duration::from_secs(1));
+    Some(db)
+}
+
+pub(super) fn origin_for_file(
+    db: &Connection,
+    path: &Path,
+    stamp: &Stamp,
+) -> Option<(String, String)> {
+    if let Ok(found) = matching_current_stamp(db, stamp) {
+        if let Some(link) = found.into_iter().next() {
+            return Some((web_url(&link.page), web_url(&link.file)));
+        }
+    }
+    db.query_row(
+        "SELECT o.page,o.url FROM download_locations l
+         JOIN download_origins o ON o.rowid=l.origin
+         WHERE l.path=?1 AND o.size=?2 AND o.mtime=?3 AND o.ns=?4
+         ORDER BY o.rowid DESC LIMIT 1",
+        params![bytes(path), stamp.size, stamp.mtime, stamp.mtime_ns],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .ok()
+    .map(|(page, file)| (web_url(&page), web_url(&file)))
+}
+
 fn links(page: &str, file: &str) -> Links {
     let file = web_url(file);
-    let mut page = web_url(page);
+    let mut page = page_url(page);
     if page == file {
         page.clear();
     }
     Links { page, file }
 }
 
-pub(super) fn database() -> Result<Connection> {
-    let directory = dirs::data_local_dir()
-        .context("Не найдена папка данных")?
-        .join("downloads-triage");
-    fs::create_dir_all(&directory)?;
+fn database_in(directory: &Path) -> Result<Connection> {
+    fs::create_dir_all(directory)?;
     let path = directory.join("download-origins.sqlite3");
     OpenOptions::new()
         .write(true)
@@ -60,8 +125,16 @@ pub(super) fn database() -> Result<Connection> {
         .open(&path)?;
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(2))?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     create_tables(&db)?;
     Ok(db)
+}
+
+pub(super) fn database() -> Result<Connection> {
+    let directory = dirs::data_local_dir()
+        .context("Не найдена папка данных")?
+        .join("downloads-triage");
+    database_in(&directory)
 }
 
 pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
@@ -189,9 +262,15 @@ pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> 
     Ok(())
 }
 
-pub(super) fn carry(source: &Snapshot, target: &Snapshot) -> Result<()> {
-    if !source.directory && enabled() {
-        let db = database()?;
+pub(super) fn carry_in(
+    state_directory: &Path,
+    source: &Snapshot,
+    target: &Snapshot,
+) -> Result<()> {
+    if !source.directory
+        && crate::browser_bridge::path_exists(&state_directory.join("download-origins.sqlite3"))?
+    {
+        let db = database_in(state_directory)?;
         for links in saved(&db, source, true)? {
             save(&db, target, &links)?;
         }
@@ -239,7 +318,7 @@ pub(crate) fn open(path: &Path, as_page: bool) -> Result<()> {
     let path = path.canonicalize()?;
     let url = lookup(&database()?, &path, as_page)?;
     ensure!(
-        Command::new("/usr/bin/xdg-open")
+        host_command("/usr/bin/xdg-open")
             .arg(url)
             .status()?
             .success(),
@@ -279,7 +358,8 @@ pub(crate) fn set_enabled(enable: bool) -> Result<()> {
         crate::browser_bridge::install(&executable)?;
         return write_menu(&path, &executable);
     }
-    remove_menu(&path)
+    remove_menu(&path)?;
+    crate::browser_bridge::uninstall()
 }
 
 fn remove_menu(target: &Path) -> Result<()> {

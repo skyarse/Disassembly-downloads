@@ -62,6 +62,9 @@ pub fn set(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
         "Не найден исполняемый файл приложения"
     );
     let text = format!("[Desktop Entry]\nType=Application\nName=Downloads Triage\nName[ru]=Загрузки на разбор\nExec=/usr/bin/env -- {} --background\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n", executable_argument(executable)?);
+    if fs::read(&target).is_ok_and(|existing| existing == text.as_bytes()) {
+        return Ok(());
+    }
     let temporary = directory.join(".downloads-triage.desktop.new");
     let mut file = OpenOptions::new()
         .write(true)

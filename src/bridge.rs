@@ -53,10 +53,19 @@ pub mod ffi {
 
 pub struct BackendRust {
     response: QString,
-    sender: mpsc::SyncSender<String>,
+    sender: Option<mpsc::SyncSender<String>>,
     receiver: mpsc::Receiver<String>,
     pause_guard: Arc<AtomicBool>,
     window_open: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for BackendRust {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 impl Default for BackendRust {
     fn default() -> Self {
@@ -66,7 +75,7 @@ impl Default for BackendRust {
         let window_open = Arc::new(AtomicBool::new(false));
         let worker_window = window_open.clone();
         let worker_guard = pause_guard.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let mut engine = crate::core::Engine::open_default();
             if let Ok(engine) = &mut engine {
                 engine.set_pause_guard(worker_guard);
@@ -114,10 +123,11 @@ impl Default for BackendRust {
         });
         Self {
             response: QString::default(),
-            sender,
+            sender: Some(sender),
             receiver,
             pause_guard,
             window_open,
+            worker: Some(worker),
         }
     }
 }
@@ -145,10 +155,21 @@ impl ffi::Backend {
     pub fn request(mut self: Pin<&mut Self>, command: &QString) {
         let request =
             serde_json::from_str::<serde_json::Value>(&command.to_string()).unwrap_or_default();
-        if request["op"] == "set_mode" && request["mode"] != "automatic" {
-            self.rust().pause_guard.store(true, Ordering::Release);
-        }
-        if self.rust().sender.try_send(command.to_string()).is_err() {
+        let pause_requested = request["op"] == "set_mode" && request["mode"] != "automatic";
+        let previous_guard = if pause_requested {
+            Some(self.rust().pause_guard.swap(true, Ordering::AcqRel))
+        } else {
+            None
+        };
+        let sent = self
+            .rust()
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(command.to_string()).is_ok());
+        if !sent {
+            if let Some(previous) = previous_guard {
+                self.rust().pause_guard.store(previous, Ordering::Release);
+            }
             let reply = serde_json::json!({"error":"Очередь операций занята. Повторите действие.", "request_id":request["request_id"], "operation":request["op"]}).to_string();
             self.as_mut().set_response(QString::from(reply.as_str()));
             self.as_mut().finished();

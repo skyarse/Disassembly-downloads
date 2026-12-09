@@ -1,19 +1,34 @@
+const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
 const summary = document.getElementById("summary");
 const message = document.getElementById("message");
 const list = document.getElementById("files");
+const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
+
+function isTrackingParam(name) {
+    const lower = name.toLowerCase();
+    return lower.startsWith("utm_") || trackingParams.has(lower);
+}
 
 function showMessage(text = "") {
     message.textContent = text;
     message.hidden = !text;
 }
 
-function webAddress(value) {
+function webAddress(value, cleanPage = false) {
+    if (typeof value !== "string" || value.length > 16384) return "";
     try {
         const url = new URL(value);
-        return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password
-            ? url.href
-            : "";
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+            return "";
+        }
+        if (cleanPage) {
+            url.hash = "";
+            for (const key of [...url.searchParams.keys()]) {
+                if (isTrackingParam(key)) url.searchParams.delete(key);
+            }
+        }
+        return url.href;
     } catch {
         return "";
     }
@@ -24,7 +39,7 @@ class ConnectionError extends Error {}
 async function request(input) {
     let reply;
     try {
-        reply = await browser.runtime.sendNativeMessage(host, input);
+        reply = await api.runtime.sendNativeMessage(host, input);
     } catch (error) {
         throw new ConnectionError(error?.message || "");
     }
@@ -40,7 +55,7 @@ function describeError(error, title) {
     if (error instanceof ConnectionError) {
         const hint = "В настройках приложения нажмите «Восстановить связь с браузером».";
         if (title) summary.textContent = "Не удалось связаться с «Загрузками на разбор»";
-        showMessage(detail ? hint + " Firefox: " + detail : hint);
+        showMessage(detail ? hint + " Браузер: " + detail : hint);
     } else {
         if (title) summary.textContent = "Не удалось получить список загрузок";
         showMessage(detail || "Приложение не смогло выполнить запрос.");
@@ -94,13 +109,13 @@ async function load(page) {
     let result = await request(query);
     if (result.legacy_urls.length) {
         const wanted = new Set(result.legacy_urls);
-        const downloads = await browser.downloads.search({ state: "complete" });
+        const downloads = await api.downloads.search({ state: "complete" });
         const candidates = [];
         for (const item of downloads) {
             if (item.incognito || !item.filename?.startsWith("/")) continue;
             const url = webAddress(item.url) || webAddress(item.finalUrl);
             if (wanted.has(url)) candidates.push({ path: item.filename, url });
-            if (wanted.has("") && webAddress(item.referrer) === page) {
+            if (wanted.has("") && webAddress(item.referrer, true) === page) {
                 candidates.push({ path: item.filename, url: "" });
             }
         }
@@ -126,8 +141,8 @@ async function load(page) {
 
 async function start() {
     try {
-        const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-        const page = webAddress(tab?.url);
+        const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+        const page = webAddress(tab?.url, true);
         if (!page) {
             summary.textContent = "Откройте веб-страницу";
             return;

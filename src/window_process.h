@@ -1,11 +1,28 @@
 #pragma once
 
 #include <QCoreApplication>
+#include <QObject>
 #include <QProcess>
 #include <QString>
 
 inline QProcess &window_process() {
-    static auto *process = new QProcess(QCoreApplication::instance());
+    static QProcess *process = [] {
+        auto *app = QCoreApplication::instance();
+        auto *child = new QProcess(app);
+        if (app) {
+            QObject::connect(app, &QCoreApplication::aboutToQuit, child, [child] {
+                if (child->state() != QProcess::NotRunning) {
+                    child->write("{\"window_action\":\"quit\"}\n");
+                    child->closeWriteChannel();
+                    if (!child->waitForFinished(1500)) {
+                        child->terminate();
+                        if (!child->waitForFinished(500)) child->kill();
+                    }
+                }
+            });
+        }
+        return child;
+    }();
     return *process;
 }
 

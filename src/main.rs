@@ -26,12 +26,12 @@ fn main() {
             if let Err(error) = result {
                 let message = error.to_string();
                 eprintln!("{message}");
-                let status = std::process::Command::new("/usr/bin/kdialog")
+                let status = core::host_command("/usr/bin/kdialog")
                     .arg("--sorry")
                     .arg(&message)
                     .status();
                 if !status.is_ok_and(|status| status.success()) {
-                    let _ = std::process::Command::new("/usr/bin/notify-send")
+                    let _ = core::host_command("/usr/bin/notify-send")
                         .arg("Загрузки на разбор")
                         .arg(message)
                         .status();

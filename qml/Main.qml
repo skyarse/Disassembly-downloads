@@ -41,6 +41,11 @@ ApplicationWindow {
     font.pixelSize: 14
     property var appState: ({queue: [], history: [], matches: [], first_run: true})
     property var config: ({root: "", root_automatic: true, sources: [], only_new: false, categories: [], rules: [], exclusions: [], mode: "manual", theme: "system", autostart: false})
+    property var queueData: []
+    property var historyData: []
+    property string lastConfigJson: ""
+    property string lastQueueJson: ""
+    property string lastHistoryJson: ""
     property bool busy: false
     property int pendingRequest: -1
     property string pendingOperation: ""
@@ -74,10 +79,10 @@ ApplicationWindow {
     readonly property var additionalSources: config.sources || []
     readonly property var sourcePaths: [config.root].concat(additionalSources.map(source => source.path))
     readonly property bool hasError: !!appState.error || !!(appState.source_errors || []).length
-    readonly property var queueRows: (appState.queue || []).filter(row => mode !== "automatic" || !isAutomaticCandidate(row))
+    readonly property var queueRows: (queueData || []).filter(row => mode !== "automatic" || !isAutomaticCandidate(row))
     readonly property int waitingCount: mode === "automatic" ? automaticCandidates.length : 0
-    readonly property var automaticCandidates: (appState.queue || []).filter(isAutomaticCandidate)
-    readonly property var historyRows: (appState.history || []).filter(entry => {
+    readonly property var automaticCandidates: (queueData || []).filter(isAutomaticCandidate)
+    readonly property var historyRows: (historyData || []).filter(entry => {
         let query = historyFilter.text.trim().toLowerCase()
         return !query || (entry.source + " " + entry.destination).toLowerCase().includes(query)
     })
@@ -127,9 +132,12 @@ ApplicationWindow {
     function basename(path) { return String(path || "").split("/").filter(part => part.length).pop() || "Папка не выбрана" }
     function sizeLabel(size) { return size < 1048576 ? Math.max(1, Math.round(size / 1024)) + " КБ" : (size / 1048576).toFixed(1) + " МБ" }
     function keepValid(values, rows) {
-        let result = {}, ids = rows.map(row => row.id)
-        Object.keys(values).forEach(id => { if (ids.includes(id)) result[id] = values[id] })
-        return result
+        let result = {}, ids = rows.map(row => row.id), changed = false
+        Object.keys(values).forEach(id => {
+            if (ids.includes(id)) result[id] = values[id]
+            else changed = true
+        })
+        return changed ? result : values
     }
     function copy(value) { return JSON.parse(JSON.stringify(value)) }
     function saveConfig(value) { value.theme = themeChoice; send({op: "save", config: value}) }
@@ -161,7 +169,9 @@ ApplicationWindow {
         ruleName.text = row ? row.name : ""
         extensions.text = row ? row.condition.extensions.join(", ") : ""
         pattern.text = row ? row.condition.pattern : ""
+        ruleDomain.text = row && row.condition.domain ? row.condition.domain : ""
         ruleCategory.currentIndex = row ? Math.max(0, config.categories.findIndex(c => c.id === row.category_id)) : 0
+        ruleDialog.selectedCategoryId = config.categories[ruleCategory.currentIndex] ? config.categories[ruleCategory.currentIndex].id : ""
         ruleAction.currentIndex = row && row.action === "suggest" ? 1 : 0
         ruleActive.checked = row ? row.active : true
         ruleSeasons.checked = !!(row && row.seasons)
@@ -174,17 +184,18 @@ ApplicationWindow {
         ruleDialog.open()
     }
     function conditionFromEditor() {
-        return {extensions: extensions.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length), pattern: pattern.text}
+        return {extensions: extensions.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length), pattern: pattern.text, domain: ruleDomain.text.trim().toLowerCase()}
     }
     function ruleFromDecision(row) {
         let folder = target(row)
         let source = row.source || config.root
         let relative = relativeFolder(source, folder)
-        let category = config.categories.find(c => c.folder === folder || c.folder === relative)
+        let category = config.categories.find(c => (row.categoryId && c.id === row.categoryId) || c.folder === folder || c.folder === relative)
         if (!category) {
-            pendingDecision = {name: row.name, destination: relative, source: source}
+            let categoryId = "category-" + Date.now()
+            pendingDecision = {name: row.name, destination: relative, source: source, categoryId: categoryId}
             categoryDialog.categoryIndex = -1
-            categoryDialog.categoryId = "category-" + Date.now()
+            categoryDialog.categoryId = categoryId
             categoryName.text = relative.split("/").filter(x => x.length).pop() || ""
             categoryFolder.text = relative
             categoryDialog.open()
@@ -194,6 +205,7 @@ ApplicationWindow {
         ruleName.text = row.name
         pattern.text = row.name.replace(/([*?[\]{}\\])/g, "\\$1")
         ruleCategory.currentIndex = config.categories.findIndex(c => c.id === category.id)
+        ruleDialog.selectedCategoryId = category.id
         if (additionalSources.length) ruleScope.currentIndex = ruleDialog.scopePaths.indexOf(source)
     }
     function stateName(value) {
@@ -395,10 +407,32 @@ ApplicationWindow {
         let wasFirstRun = !!appState.first_run
         let hadError = hasError
         let requested = response.request_id === pendingRequest
+        let isTick = response.operation === "tick"
         if (requested) { busy = false; pendingOperation = "" }
         if (response.config) {
-            window.appState = response
-            window.config = response.config
+            let previousError = appState.error || ""
+            window.appState = isTick && !response.error && previousError
+                ? Object.assign({}, response, {error: previousError})
+                : response
+            let configJson = JSON.stringify(response.config)
+            if (configJson !== lastConfigJson) {
+                lastConfigJson = configJson
+                window.config = response.config
+                if (ruleDialog.visible && ruleDialog.selectedCategoryId) {
+                    let restoredIndex = response.config.categories.findIndex(c => c.id === ruleDialog.selectedCategoryId)
+                    if (restoredIndex >= 0) ruleCategory.currentIndex = restoredIndex
+                }
+            }
+            let queueJson = JSON.stringify(response.queue || [])
+            if (queueJson !== lastQueueJson) {
+                lastQueueJson = queueJson
+                queueData = response.queue || []
+            }
+            let historyJson = JSON.stringify(response.history || [])
+            if (historyJson !== lastHistoryJson) {
+                lastHistoryJson = historyJson
+                historyData = response.history || []
+            }
             if (!rootDirty || response.operation === "save") { rootField.text = response.config.root; rootDirty = false }
             themeChoice = response.config.theme || "system"
             selected = keepValid(selected, response.queue)
@@ -407,7 +441,7 @@ ApplicationWindow {
         if (response.error) notice = response.error
         else if (response.source_errors && response.source_errors.length) notice = "Не удалось проверить: " + response.source_errors.join("; ")
         else if (response.message) notice = response.message
-        else if (requested || hadError) notice = response.first_run ? "Выберите папку, чтобы начать. Сначала покажем файлы, ничего не перемещая." : "Все изменения сохраняются локально."
+        else if (requested || (hadError && !isTick)) notice = response.first_run ? "Выберите папку, чтобы начать. Сначала покажем файлы, ничего не перемещая." : "Все изменения сохраняются локально."
         if (ruleDialog.visible && ruleDialog.awaitingTest && requested && response.operation === "test") {
             ruleDialog.awaitingTest = false
             ruleDialog.tested = !response.error
@@ -423,8 +457,10 @@ ApplicationWindow {
             duplicatePaths = response.duplicates || []
             duplicateDialog.open()
         }
-        if (pendingDecision && !categoryDialog.visible && !response.error && requested) {
-            let decision = pendingDecision; pendingDecision = null; ruleFromDecision(decision)
+        if (pendingDecision && !categoryDialog.visible && requested && response.operation === "save") {
+            let decision = pendingDecision
+            pendingDecision = null
+            if (!response.error) ruleFromDecision(decision)
         }
     }
     Component.onCompleted: {
@@ -562,7 +598,10 @@ ApplicationWindow {
                         if (categoryDialog.categoryIndex < 0) value.categories.push(item)
                         else {
                             let previous = value.categories[categoryDialog.categoryIndex]
-                            if (!categoryDialog.rebind && previous.folder === item.folder) item.device = previous.device
+                            if (!categoryDialog.rebind && previous.folder === item.folder) {
+                                item.device = previous.device
+                                item.volume = previous.volume
+                            }
                             value.categories[categoryDialog.categoryIndex] = item
                         }
                         categoryDialog.close(); saveConfig(value)
@@ -575,6 +614,7 @@ ApplicationWindow {
         id: ruleDialog
         property int ruleIndex: -1
         property string ruleId: ""
+        property string selectedCategoryId: ""
         property bool tested: false
         property bool awaitingTest: false
         property string matchesText: ""
@@ -592,11 +632,17 @@ ApplicationWindow {
                 ColumnLayout { Layout.fillWidth: true; Copy { text: "Расширения" } Input { id: extensions; enabled: !busy; Layout.fillWidth: true; placeholderText: "zip, tar.gz"; onTextEdited: ruleDialog.tested = false } }
                 ColumnLayout { Layout.fillWidth: true; Copy { text: "Шаблон имени" } Input { id: pattern; enabled: !busy; Layout.fillWidth: true; placeholderText: "Screenshot*"; onTextEdited: ruleDialog.tested = false } }
             }
-            Small { text: "Пустое поле — любое значение. Если заполнены оба, должны совпасть оба условия. * заменяет любой текст, ? — один символ."; Layout.fillWidth: true }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                Copy { text: "Домен сайта" }
+                Input { id: ruleDomain; enabled: !busy; Layout.fillWidth: true; placeholderText: "Например, github.com (необязательно)"; onTextEdited: ruleDialog.tested = false }
+            }
+            Small { text: "Пустое поле — любое значение. Если заполнено несколько полей, должны совпасть все. * заменяет любой текст, ? — один символ."; Layout.fillWidth: true }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 16
-                ColumnLayout { Layout.fillWidth: true; Copy { text: "Куда переместить" } Select { id: ruleCategory; enabled: !busy; Layout.fillWidth: true; model: config.categories; textRole: "name"; onActivated: ruleDialog.tested = false } }
+                ColumnLayout { Layout.fillWidth: true; Copy { text: "Куда переместить" } Select { id: ruleCategory; enabled: !busy; Layout.fillWidth: true; model: config.categories; textRole: "name"; onActivated: { ruleDialog.tested = false; ruleDialog.selectedCategoryId = config.categories[currentIndex] ? config.categories[currentIndex].id : "" } } }
                 ColumnLayout { Layout.fillWidth: true; Copy { text: "Действие" } Select { id: ruleAction; enabled: !busy; Layout.fillWidth: true; model: ["Переместить", "Предложить"] } }
             }
             Check { id: ruleActive; text: "Правило активно"; enabled: !busy }
@@ -806,6 +852,7 @@ ApplicationWindow {
                                         spacing: 5
                                         Copy { text: modelData.name; font.bold: true; Layout.fillWidth: true; elide: Text.ElideMiddle }
                                         Small { text: modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap }
+                                        Small { text: "Источник: " + modelData.origin_host; visible: !!(modelData.origin_host || "").length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: (modelData.companions || []).join(", "); visible: !!(modelData.companions || []).length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: modelData.source; visible: additionalSources.length > 0; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
                                     }
@@ -831,6 +878,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     spacing: 10
                                     ActionButton { text: "Создать правило"; enabled: !busy && !modelData.directory && !!target(modelData); onClicked: ruleFromDecision(modelData) }
+                                    ActionButton { text: "Источник ↗"; visible: !!(modelData.origin_page || modelData.origin_file); onClicked: Qt.openUrlExternally(modelData.origin_page || modelData.origin_file) }
                                     ActionButton { text: "Дубликаты…"; enabled: !busy && modelData.ready && !modelData.directory; onClicked: chooseFolder("duplicates", modelData.id, modelData.source) }
                                     Item { Layout.fillWidth: true }
                                     ActionButton { text: "Отложить"; enabled: !busy; onClicked: send({op: "defer", id: modelData.id}) }
@@ -873,8 +921,16 @@ ApplicationWindow {
                                         Layout.minimumWidth: 0
                                         spacing: 5
                                         Copy { text: (index + 1) + ". " + modelData.name; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
-                                        Small { text: (modelData.condition.pattern || "Любое имя") + " · " + (modelData.condition.extensions.length ? modelData.condition.extensions.map(ext => "." + ext).join(", ") : "любое расширение"); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
-                                        Small { text: modelData.source || ""; visible: !!modelData.source; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
+                                        Small { text: (modelData.condition.pattern || "Любое имя") + " · " + (modelData.condition.extensions.length ? modelData.condition.extensions.map(ext => "." + ext).join(", ") : "любое расширение") + (modelData.condition.domain ? " · " + modelData.condition.domain : ""); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
+                                        Small {
+                                            readonly property bool missingSource: !!modelData.source && !sourcePaths.includes(modelData.source)
+                                            text: missingSource ? "Папка не отслеживается: " + modelData.source : (modelData.source || "")
+                                            color: missingSource ? window.danger : window.muted
+                                            visible: !!modelData.source
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideMiddle
+                                            maximumLineCount: 1
+                                        }
                                     }
                                     Tag { text: modelData.action === "move" ? "Переместить" : "Предложить"; fill: modelData.action === "move" ? window.accentWash : window.sideColor; textColor: window.ink }
                                 }
@@ -1056,7 +1112,7 @@ ApplicationWindow {
                                     checked: !!appState.download_origins
                                     onToggled: send({op: "set_download_origins", enabled: checked})
                                 }
-                                Small { text: "Расширение Firefox, Chrome или Chromium передаёт источники завершённых загрузок. Ссылки хранятся на этом компьютере."; Layout.fillWidth: true }
+                                Small { text: "Расширение Firefox, Chrome или Chromium передаёт источники завершённых загрузок и позволяет искать уже скачанные с открытой страницы файлы. Ссылки хранятся локально."; Layout.fillWidth: true }
                                 ActionButton {
                                     text: "Восстановить связь с браузером"
                                     enabled: !busy && !!appState.download_origins

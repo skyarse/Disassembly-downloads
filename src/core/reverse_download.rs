@@ -1,4 +1,4 @@
-use super::{bytes, download_origin, from_bytes, Snapshot, Stamp};
+use super::{bytes, download_origin, from_bytes, host_command, Snapshot, Stamp};
 use anyhow::{ensure, Context, Result};
 use cxx_qt_lib::QUrl;
 use rusqlite::{params, Connection, OpenFlags};
@@ -7,7 +7,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 
@@ -52,14 +52,20 @@ fn same_file(path: &Path, expected: &Snapshot) -> bool {
     };
     let current = Stamp::of(&metadata);
     let saved = &expected.stamp;
-    metadata.is_file()
-        && current.dev == saved.dev
-        && current.ino == saved.ino
-        && current.size == saved.size
-        && current.mtime == saved.mtime
-        && current.mtime_ns == saved.mtime_ns
-        && (current == *saved
-            || Snapshot::read(path).is_ok_and(|observed| expected.same_content(&observed)))
+    if !metadata.is_file()
+        || current.size != saved.size
+        || current.mtime != saved.mtime
+        || current.mtime_ns != saved.mtime_ns
+    {
+        return false;
+    }
+    if current == *saved {
+        return true;
+    }
+    Snapshot::read(path).is_ok_and(|observed| {
+        expected.same_content(&observed)
+            || (current.ino == saved.ino && expected.same_payload(&observed))
+    })
 }
 
 fn history() -> Result<Option<Connection>> {
@@ -75,12 +81,13 @@ fn history() -> Result<Option<Connection>> {
 }
 
 fn origins(db: &Connection, page: &str) -> Result<Vec<Origin>> {
+    let canonical_page = download_origin::page_url(page);
     let mut query = db.prepare(
         "SELECT o.rowid,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
-         WHERE o.page=?1 ORDER BY o.rowid DESC",
+         WHERE o.page=?1 OR o.page=?2 ORDER BY o.rowid DESC",
     )?;
-    let mut rows = query.query([page])?;
+    let mut rows = query.query(params![page, canonical_page])?;
     let mut origins = Vec::new();
     while let Some(row) = rows.next()? {
         origins.push(Origin {
@@ -309,7 +316,7 @@ pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
     else {
         return Ok(false);
     };
-    if Command::new("dolphin")
+    if host_command("dolphin")
         .args(["--select", "--"])
         .arg(&path)
         .stdin(Stdio::null())
@@ -321,7 +328,7 @@ pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
         return Ok(true);
     }
     let folder = path.parent().context("Папка файла недоступна")?;
-    Command::new("xdg-open")
+    host_command("xdg-open")
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -494,5 +501,42 @@ mod tests {
             .is_some_and(
                 |file| !file.available && file.path.as_deref() == Some(previous.as_path())
             ));
+    }
+
+    #[test]
+    fn fragment_in_page_url_matches_referrer_and_survives_dev_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("release.tar.gz");
+        fs::write(&file, b"archive payload").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let snapshot = Snapshot::read(&file).unwrap();
+        let s = snapshot.stamp;
+        db.execute(
+            "INSERT INTO download_origins VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                (s.dev.wrapping_add(1)).to_string(),
+                s.ino.to_string(),
+                s.size,
+                s.mtime,
+                s.mtime_ns,
+                s.ctime,
+                s.ctime_ns,
+                snapshot.hash,
+                "https://example.test/releases?version=1",
+                "https://cdn.test/release.tar.gz"
+            ],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO download_locations VALUES(?1,?2)",
+            params![id, bytes(&file)],
+        )
+        .unwrap();
+        let page = "https://example.test/releases?version=1#assets";
+        let files = locate(&db, None, page, &[]).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].available);
     }
 }

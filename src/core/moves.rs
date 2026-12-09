@@ -1,6 +1,36 @@
 use super::*;
 
-fn numbered_name(source: &Path, primary: Option<&Path>, number: usize) -> OsString {
+const COMPOUND_EXTENSIONS: &[&str] = &[
+    "tar.gz", "tar.xz", "tar.zst", "tar.bz2", "tar.lz", "tar.lz4", "tar.br",
+];
+
+fn split_compound_extension<'a>(
+    name: &'a str,
+    extra_extensions: &[&str],
+) -> Option<(&'a str, &'a str)> {
+    let bytes = name.as_bytes();
+    COMPOUND_EXTENSIONS
+        .iter()
+        .copied()
+        .chain(extra_extensions.iter().copied())
+        .filter(|ext| ext.contains('.'))
+        .filter_map(|ext| {
+            let ext_bytes = ext.as_bytes();
+            let start = bytes.len().checked_sub(ext_bytes.len())?;
+            (start > 1
+                && bytes[start - 1] == b'.'
+                && bytes[start..].eq_ignore_ascii_case(ext_bytes))
+            .then(|| (&name[..start - 1], &name[start..]))
+        })
+        .max_by_key(|(_, ext)| ext.len())
+}
+
+fn numbered_name(
+    source: &Path,
+    primary: Option<&Path>,
+    number: usize,
+    extra_extensions: &[&str],
+) -> OsString {
     let filename = source.file_name().unwrap();
     if number == 1 {
         return filename.to_os_string();
@@ -18,6 +48,12 @@ fn numbered_name(source: &Path, primary: Option<&Path>, number: usize) -> OsStri
         let mut name = filename.to_os_string();
         name.push(format!(" ({number})"));
         return name;
+    }
+    if let Some((stem, extension)) = filename
+        .to_str()
+        .and_then(|text| split_compound_extension(text, extra_extensions))
+    {
+        return format!("{stem} ({number}).{extension}").into();
     }
     let mut name = source.file_stem().unwrap_or(filename).to_os_string();
     name.push(format!(" ({number})"));
@@ -71,11 +107,19 @@ impl Engine {
             )
             .collect::<Vec<_>>();
         let primary = (!pending.companions.is_empty()).then_some(pending.path.as_path());
+        let rule_extensions = self
+            .config
+            .rules
+            .iter()
+            .flat_map(|rule| rule.condition.extensions.iter().map(String::as_str))
+            .collect::<Vec<_>>();
         let targets = (1..=10000)
             .find_map(|number| {
                 let targets = sources
                     .iter()
-                    .map(|(source, _)| directory.join(numbered_name(source, primary, number)))
+                    .map(|(source, _)| {
+                        directory.join(numbered_name(source, primary, number, &rule_extensions))
+                    })
                     .collect::<Vec<_>>();
                 (targets.iter().collect::<HashSet<_>>().len() == targets.len()
                     && targets
@@ -255,9 +299,11 @@ impl Engine {
             )?;
             let id = transaction.last_insert_rowid();
             let head = *group_head.get_or_insert(id);
+            let source_parent = item.source.parent().context("Нет исходной папки")?;
+            let original_volume = volume_id(source_parent)?;
             transaction.execute(
                 "INSERT INTO batch_members(operation,batch,group_head,original_device) VALUES(?1,?2,?3,?4)",
-                params![id, batch, head, item.snapshot.stamp.dev.to_string()],
+                params![id, batch, head, original_volume],
             )?;
             operations.push((id, group, item));
         }
@@ -296,6 +342,9 @@ impl Engine {
                         "DELETE FROM manual_only WHERE path=?1",
                         [bytes(&item.source)],
                     )?;
+                    if item.snapshot.directory {
+                        self.directories.remove(&item.source);
+                    }
                     finished.push(*id);
                 }
                 Err(error) => {
@@ -401,7 +450,7 @@ impl Engine {
             staged.same_content(&published),
             "Итоговая копия не прошла проверку"
         );
-        let _ = super::download_origin::carry(expected, &published);
+        let _ = super::download_origin::carry_in(&self.state_directory, expected, &published);
         expected.verify(source)?;
         rename_noreplace(source, &holding)?;
         let ready = (|| -> Result<()> {
@@ -425,7 +474,7 @@ impl Engine {
             return Err(error);
         }
         let removed = if expected.directory {
-            fs::remove_dir_all(&holding)
+            payload::remove_tree(&holding)
         } else {
             fs::remove_file(&holding)
         };
@@ -512,7 +561,7 @@ impl Engine {
         Ok(Some((false, None, message)))
     }
 
-    pub(super) fn find_duplicates(&self, token: &str, root: &Path) -> Result<Vec<String>> {
+    pub(super) fn find_duplicates(&self, token: &str, root: &Path) -> Result<(Vec<String>, usize)> {
         let item = self.pending.get(token).context("Предпросмотр устарел")?;
         let source = item
             .snapshot
@@ -525,19 +574,33 @@ impl Engine {
         let mut stack = vec![root];
         let mut visited = HashSet::new();
         let mut result = Vec::new();
+        let mut skipped = 0usize;
         while let Some(directory) = stack.pop() {
-            let metadata = fs::symlink_metadata(&directory)?;
+            let Ok(metadata) = fs::symlink_metadata(&directory) else {
+                skipped += 1;
+                continue;
+            };
             if !metadata.is_dir() || !visited.insert((metadata.dev(), metadata.ino())) {
                 continue;
             }
-            for entry in fs::read_dir(directory)? {
-                let entry = entry?;
+            let Ok(entries) = fs::read_dir(&directory) else {
+                skipped += 1;
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    skipped += 1;
+                    continue;
+                };
                 let path = entry.path();
-                let metadata = fs::symlink_metadata(&path)?;
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
                 if metadata.is_dir() {
                     stack.push(path);
                 } else if metadata.is_file()
                     && metadata.len() == source.stamp.size
+                    && (metadata.dev(), metadata.ino()) != (source.stamp.dev, source.stamp.ino)
                     && path != item.path
                     && Snapshot::read(&path).is_ok_and(|snapshot| source.same_payload(&snapshot))
                 {
@@ -546,6 +609,6 @@ impl Engine {
             }
         }
         result.sort();
-        Ok(result)
+        Ok((result, skipped))
     }
 }
