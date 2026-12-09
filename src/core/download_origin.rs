@@ -224,33 +224,35 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
 }
 
 pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> Result<()> {
-    ensure!(
-        enabled(),
-        "Включите источники загрузок в настройках «Загрузок на разбор»."
-    );
+    let lang = crate::i18n::configured_language();
+    ensure!(enabled(), "{}", crate::i18n::text(lang, "err.origins_disabled"));
     ensure!(
         path.is_absolute(),
-        "Браузер не передал абсолютный путь файла"
+        "{}",
+        crate::i18n::text(lang, "err.origin_not_absolute")
     );
     let path = path
         .canonicalize()
-        .context("Скачанный файл уже перемещён или недоступен")?;
+        .with_context(|| crate::i18n::text(lang, "err.origin_moved"))?;
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(
         metadata.is_file() && size.is_none_or(|size| metadata.len() == size),
-        "Скачанный файл изменился или недоступен"
+        "{}",
+        crate::i18n::text(lang, "err.origin_file_changed")
     );
     let links = links(page, file);
     ensure!(
         !links.page.is_empty() || !links.file.is_empty(),
-        "Браузер не передал адрес загрузки"
+        "{}",
+        crate::i18n::text(lang, "err.origin_no_url")
     );
     let snapshot = Snapshot::read(&path)?;
     ensure!(
         snapshot.stamp == Stamp::of(&metadata) && !snapshot.directory,
-        "Файл изменился при сохранении источника"
+        "{}",
+        crate::i18n::text(lang, "err.origin_changed_while_saving")
     );
-    ensure!(enabled(), "Запоминание источников отключено");
+    ensure!(enabled(), "{}", crate::i18n::text(lang, "err.origins_disabled"));
     let mut db = database()?;
     let transaction = db.transaction()?;
     let origin = save(&transaction, &snapshot, &links)?;
@@ -275,8 +277,9 @@ pub(super) fn carry_in(state_directory: &Path, source: &Snapshot, target: &Snaps
 }
 
 fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
+    let lang = crate::i18n::configured_language();
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(metadata.is_file(), "Выберите обычный файл");
+    ensure!(metadata.is_file(), "{}", crate::i18n::text(lang, "err.origin_regular_only"));
     let stamp = Stamp::of(&metadata);
     let mut known = matching_current_stamp(db, &stamp)?;
     if known.is_empty()
@@ -304,13 +307,14 @@ fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
     urls.dedup();
     match urls.as_slice() {
         [url] if !url.is_empty() => Ok(url.clone()),
-        [] | [_] if as_page => bail!("Страница загрузки для этого файла не найдена. Если сохранился прямой адрес, его можно открыть действием «Открыть ссылку на файл»."),
-        [] | [_] => bail!("Ссылка на файл не найдена."),
-        _ => bail!("Найдено несколько источников для файлов с одинаковым содержимым."),
+        [] | [_] if as_page => bail!("{}", crate::i18n::text(lang, "err.page_not_found")),
+        [] | [_] => bail!("{}", crate::i18n::text(lang, "err.file_link_not_found")),
+        _ => bail!("{}", crate::i18n::text(lang, "err.multiple_origins")),
     }
 }
 
 pub(crate) fn open(path: &Path, as_page: bool) -> Result<()> {
+    let lang = crate::i18n::configured_language();
     let path = path.canonicalize()?;
     let url = lookup(&database()?, &path, as_page)?;
     ensure!(
@@ -318,7 +322,8 @@ pub(crate) fn open(path: &Path, as_page: bool) -> Result<()> {
             .arg(url)
             .status()?
             .success(),
-        "Не удалось открыть браузер"
+        "{}",
+        crate::i18n::text(lang, "err.browser_open_failed")
     );
     Ok(())
 }
@@ -430,10 +435,8 @@ mod tests {
         save(&db, &Snapshot::read(&other_download).unwrap(), &other).unwrap();
         assert_eq!(lookup(&db, &other_download, true).unwrap(), other.page);
         assert!(lookup(&db, &copied, true).is_err());
-        assert!(lookup(&db, &unidentified, true)
-            .unwrap_err()
-            .to_string()
-            .contains("несколько"));
+        let ambiguous = lookup(&db, &unidentified, true).unwrap_err().to_string();
+        assert!(ambiguous.contains("несколько") || ambiguous.contains("Multiple"));
 
         fs::write(&copied, "changed data").unwrap();
         assert!(lookup(&db, &copied, true).is_err());

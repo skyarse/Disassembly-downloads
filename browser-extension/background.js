@@ -2,6 +2,24 @@ const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
 const pendingPages = new Map();
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
+const messages = {
+    en: {
+        title: "Downloads Triage",
+        notSaved: "Download source was not saved.",
+        enableIntegration: "Enable browser integration in Downloads Triage settings.",
+    },
+    ru: {
+        title: "Загрузки на разбор",
+        notSaved: "Источник загрузки не сохранён.",
+        enableIntegration: "Включите интеграцию в настройках «Загрузок на разбор».",
+    },
+};
+
+function t(key) {
+    const raw = (api.i18n?.getUILanguage?.() || globalThis.navigator?.language || "en").toLowerCase();
+    const lang = raw.startsWith("ru") ? "ru" : "en";
+    return messages[lang][key] ?? messages.en[key];
+}
 
 function isTrackingParam(name) {
     const lower = name.toLowerCase();
@@ -73,7 +91,7 @@ function rememberPending(id, page) {
 
 async function status(error = "") {
     await api.action.setBadgeText({ text: error ? "!" : "" });
-    await api.action.setTitle({ title: error || "Загрузки на разбор" });
+    await api.action.setTitle({ title: error || t("title") });
 }
 
 if (api.downloads.onCreated) {
@@ -110,12 +128,12 @@ api.downloads.onChanged.addListener(async delta => {
                     : null,
             });
             if (!response?.ok) {
-                await status(response?.message || "Источник загрузки не сохранён.");
+                await status(response?.message || t("notSaved"));
                 return;
             }
             await status();
         }
     } catch {
-        await status("Включите интеграцию в настройках «Загрузок на разбор».");
+        await status(t("enableIntegration"));
     }
 });

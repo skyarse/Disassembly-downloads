@@ -6,11 +6,12 @@ const { runInNewContext } = require("node:vm");
 
 const background = readFileSync("browser-extension/background.js", "utf8");
 
-function start(browser, item, sendNativeMessage, activeTab = null) {
+function start(browser, item, sendNativeMessage, activeTab = null, locale = "en-US") {
     let onChanged;
     let onCreated;
     const badges = [];
     const api = {
+        i18n: { getUILanguage: () => locale },
         downloads: {
             onCreated: { addListener: callback => { onCreated = callback; } },
             onChanged: { addListener: callback => { onChanged = callback; } },
@@ -97,9 +98,11 @@ test("ignores private downloads and reports an unavailable bridge", async () => 
     assert.deepEqual(badges, ["!"]);
 });
 
-test("browser manifests agree with the native messaging allowlist", () => {
+test("browser manifests agree with the native messaging allowlist and locale catalogs", () => {
     const firefox = JSON.parse(readFileSync("browser-extension/firefox.json", "utf8"));
     const chromium = JSON.parse(readFileSync("browser-extension/chromium.json", "utf8"));
+    const enMessages = JSON.parse(readFileSync("browser-extension/_locales/en/messages.json", "utf8"));
+    const ruMessages = JSON.parse(readFileSync("browser-extension/_locales/ru/messages.json", "utf8"));
     const bridge = readFileSync("src/browser_bridge.rs", "utf8");
     const chromiumId = createHash("sha256").update(Buffer.from(chromium.key, "base64"))
         .digest("hex").slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
@@ -108,6 +111,9 @@ test("browser manifests agree with the native messaging allowlist", () => {
     assert.deepEqual(firefox.permissions, ["downloads", "nativeMessaging", "tabs"]);
     assert.deepEqual(chromium.permissions, ["downloads", "nativeMessaging", "tabs"]);
     assert.equal(chromium.action.default_popup, "popup.html");
+    assert.equal(firefox.default_locale, "en");
+    assert.equal(chromium.default_locale, "en");
+    assert.deepEqual(Object.keys(enMessages).sort(), Object.keys(ruMessages).sort());
 });
 
 const popup = readFileSync("browser-extension/popup.js", "utf8");
@@ -126,25 +132,32 @@ function element() {
     };
 }
 
-async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser") {
+async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US") {
     const elements = { summary: element(), message: element(), files: element() };
     const api = {
+        i18n: { getUILanguage: () => locale },
         tabs: { query: async () => [{ url }] },
         runtime: { sendNativeMessage },
         downloads: { search: async () => downloads },
     };
     const document = {
+        documentElement: { lang: "" },
+        title: "",
         getElementById: id => elements[id],
         createElement: element,
     };
     await runInNewContext(popup, { URL, TextEncoder, [globalName]: api, document });
-    return elements;
+    return { ...elements, document };
 }
 
-test("popup uses the exact page without fragment or tracking params in Firefox and Chromium", async () => {
+test("popup uses the exact page without fragment or tracking params in Firefox and Chromium (en and ru)", async () => {
     const tabUrl = "https://site.test/version?build=2&utm_source=news#stable";
     const page = "https://site.test/version?build=2";
-    for (const globalName of ["browser", "chrome"]) {
+    const cases = [
+        { globalName: "browser", locale: "en-US", summary: "Already downloaded", show: "Show in Dolphin", missing: "File unavailable" },
+        { globalName: "chrome", locale: "ru-RU", summary: "Уже скачано", show: "Показать в Dolphin", missing: "Файл недоступен" },
+    ];
+    for (const item of cases) {
         const requests = [];
         const ui = await openPopup(tabUrl, async (host, request) => {
             assert.equal(host, "net.skyarse.downloads_triage");
@@ -158,14 +171,14 @@ test("popup uses the exact page without fragment or tracking params in Firefox a
                     { id: 2, name: "missing.zip", available: false },
                 ],
             };
-        }, [], globalName);
-        assert.equal(ui.summary.textContent, "Уже скачано");
+        }, [], item.globalName, item.locale);
+        assert.equal(ui.summary.textContent, item.summary);
         assert.equal(ui.files.children.length, 2);
         const [first, second] = ui.files.children;
-        assert.equal(second.children[1].textContent, "Файл недоступен");
-        assert.equal(first.children[1].textContent, "Показать в Dolphin");
+        assert.equal(second.children[1].textContent, item.missing);
+        assert.equal(first.children[1].textContent, item.show);
         await first.children[1].click();
-        assert.equal(first.children[1].textContent, "Файл недоступен");
+        assert.equal(first.children[1].textContent, item.missing);
         assert.deepEqual(requests, [
             { action: "list_downloads", page },
             { action: "show_download", page, id: 1 },
@@ -187,18 +200,18 @@ test("popup uses browser history for legacy paths and separates host failures", 
         { filename: "/mnt/private/file.zip", url: direct, incognito: true },
         { filename: "/mnt/unrelated/file.zip", url: "https://other.test/file.zip" },
     ]);
-    assert.equal(ui.summary.textContent, "Уже скачано");
+    assert.equal(ui.summary.textContent, "Already downloaded");
     assert.equal(ui.files.children[0].children[0].textContent, "file.zip");
 
     const failed = await openPopup(page, async () => { throw new Error("host missing"); });
-    assert.equal(failed.summary.textContent, "Не удалось связаться с «Загрузками на разбор»");
+    assert.equal(failed.summary.textContent, "Could not reach Downloads Triage");
     assert.equal(failed.files.children.length, 0);
     assert.match(failed.message.textContent, /host missing/);
 
     const rejected = await openPopup(page, async () => ({
         ok: false,
-        message: "Запоминание источников отключено",
+        message: "Download origins disabled",
     }));
-    assert.equal(rejected.summary.textContent, "Не удалось получить список загрузок");
-    assert.equal(rejected.message.textContent, "Запоминание источников отключено");
+    assert.equal(rejected.summary.textContent, "Could not load downloads");
+    assert.equal(rejected.message.textContent, "Download origins disabled");
 });

@@ -36,11 +36,12 @@ ApplicationWindow {
     readonly property bool canUnload: !busy && !rootDirty && !ruleDialog.visible && !categoryDialog.visible && !exclusionDialog.visible && !moveConfirm.visible && !undoDialog.visible && !folders.visible && !importFile.visible && !exportFile.visible && !autoConfirm.visible && !importConfirm.visible && !duplicateDialog.visible && Object.keys(selected).length === 0 && Object.keys(destinations).length === 0
     onCanUnloadChanged: if (!visible && canUnload) Qt.callLater(window.unloadClosedWindow)
     visible: true
-    title: "Загрузки на разбор"
+    title: tr("app.name")
     font.family: "Sans Serif"
     font.pixelSize: 14
+    property var strings: ({})
     property var appState: ({queue: [], history: [], matches: [], first_run: true})
-    property var config: ({root: "", root_automatic: true, sources: [], only_new: false, categories: [], rules: [], exclusions: [], mode: "manual", theme: "system", autostart: false})
+    property var config: ({root: "", root_automatic: true, sources: [], only_new: false, categories: [], rules: [], exclusions: [], mode: "manual", theme: "system", language: "system", autostart: false})
     property var queueData: []
     property var historyData: []
     property string lastConfigJson: ""
@@ -60,8 +61,9 @@ ApplicationWindow {
     property var undoRequest: null
     property var pendingDecision: null
     property bool rootDirty: false
-    property string notice: "Загрузка настроек…"
+    property string notice: tr("notice.loading")
     property string themeChoice: "system"
+    property string languageChoice: "system"
     readonly property string mode: config.mode || "manual"
     readonly property bool dark: themeChoice === "dark" || (themeChoice === "system" && window.palette.window.hslLightness < 0.5)
     readonly property color canvasColor: dark ? "#171412" : "#f6f4f0"
@@ -74,8 +76,8 @@ ApplicationWindow {
     readonly property color accentWash: dark ? "#46331b" : "#fff0cf"
     readonly property color danger: dark ? "#ff9c8f" : "#b6483c"
     readonly property color success: dark ? "#80c79f" : "#3c8060"
-    readonly property var pageTitles: ["Очередь на разбор", "Правила сортировки", "Категории", "История перемещений", "Настройки"]
-    readonly property var pageHints: ["Только то, для чего нужно ваше решение", "Проверяйте условия и задавайте порядок", "Выбирайте, куда будут попадать файлы", "Каждое перемещение можно проверить и отменить", "Папка загрузок, режим работы и внешний вид"]
+    readonly property var pageTitles: [tr("page.title.queue"), tr("page.title.rules"), tr("page.title.categories"), tr("page.title.history"), tr("page.title.settings")]
+    readonly property var pageHints: [tr("page.hint.queue"), tr("page.hint.rules"), tr("page.hint.categories"), tr("page.hint.history"), tr("page.hint.settings")]
     readonly property var additionalSources: config.sources || []
     readonly property var sourcePaths: [config.root].concat(additionalSources.map(source => source.path))
     readonly property bool hasError: !!appState.error || !!(appState.source_errors || []).length
@@ -125,12 +127,25 @@ ApplicationWindow {
         if (mode === "paused") setMode("automatic")
         else autoConfirm.open()
     }
+    function tr(key, args) {
+        let text = (strings && strings[key] !== undefined) ? strings[key] : key
+        if (args) {
+            Object.keys(args).forEach(name => {
+                text = text.split("{" + name + "}").join(String(args[name]))
+            })
+        }
+        return text
+    }
     function setTheme(value) {
         themeChoice = value
         send({op: "set_theme", theme: value})
     }
-    function basename(path) { return String(path || "").split("/").filter(part => part.length).pop() || "Папка не выбрана" }
-    function sizeLabel(size) { return size < 1048576 ? Math.max(1, Math.round(size / 1024)) + " КБ" : (size / 1048576).toFixed(1) + " МБ" }
+    function setLanguage(value) {
+        languageChoice = value
+        send({op: "set_language", language: value})
+    }
+    function basename(path) { return String(path || "").split("/").filter(part => part.length).pop() || tr("app.folder_not_selected") }
+    function sizeLabel(size) { return size < 1048576 ? tr("app.size_kb", {value: Math.max(1, Math.round(size / 1024))}) : tr("app.size_mb", {value: (size / 1048576).toFixed(1)}) }
     function keepValid(values, rows) {
         let result = {}, ids = rows.map(row => row.id), changed = false
         Object.keys(values).forEach(id => {
@@ -140,7 +155,7 @@ ApplicationWindow {
         return changed ? result : values
     }
     function copy(value) { return JSON.parse(JSON.stringify(value)) }
-    function saveConfig(value) { value.theme = themeChoice; send({op: "save", config: value}) }
+    function saveConfig(value) { value.theme = themeChoice; value.language = languageChoice; send({op: "save", config: value}) }
     function localPath(url) { return decodeURIComponent(url.toString().replace(/^file:\/\//, "")) }
     function folderUrl(path) { return "file://" + path.split("/").map(encodeURIComponent).join("/") }
     function target(row) { return destinations[row.id] !== undefined ? destinations[row.id] : row.destination }
@@ -157,9 +172,9 @@ ApplicationWindow {
         folders.open()
     }
     function confirmMove(rows, folder) {
-        if (!rows.length || rows.some(row => !row.ready)) { notice = "Выберите готовые файлы."; return }
+        if (!rows.length || rows.some(row => !row.ready)) { notice = tr("notice.select_ready"); return }
         let items = rows.map(row => ({id: row.id, folder: folder || target(row)}))
-        if (items.some(row => !row.folder)) { notice = "Укажите папку назначения для каждого выбранного файла."; return }
+        if (items.some(row => !row.folder)) { notice = tr("notice.select_destination"); return }
         send({op: "plan_move", items: items, bundle: !!folder})
     }
     function editRule(index, row) {
@@ -209,7 +224,14 @@ ApplicationWindow {
         if (additionalSources.length) ruleScope.currentIndex = ruleDialog.scopePaths.indexOf(source)
     }
     function stateName(value) {
-        return ({moved: "Перемещено", undone: "Отменено", planned: "Начато", undo_planned: "Отмена начата", needs_review: "Нужна проверка", error: "Не завершено"})[value] || value
+        return ({
+            moved: tr("state.moved"),
+            undone: tr("state.undone"),
+            planned: tr("state.planned"),
+            undo_planned: tr("state.undo_planned"),
+            needs_review: tr("state.needs_review"),
+            error: tr("state.error")
+        })[value] || value
     }
 
 
@@ -409,6 +431,7 @@ ApplicationWindow {
         let requested = response.request_id === pendingRequest
         let isTick = response.operation === "tick"
         if (requested) { busy = false; pendingOperation = "" }
+        if (response.strings) window.strings = response.strings
         if (response.config) {
             let previousError = appState.error || ""
             window.appState = isTick && !response.error && previousError
@@ -435,17 +458,18 @@ ApplicationWindow {
             }
             if (!rootDirty || response.operation === "save") { rootField.text = response.config.root; rootDirty = false }
             themeChoice = response.config.theme || "system"
+            languageChoice = response.config.language || "system"
             selected = keepValid(selected, response.queue)
             destinations = keepValid(destinations, response.queue)
         }
         if (response.error) notice = response.error
-        else if (response.source_errors && response.source_errors.length) notice = "Не удалось проверить: " + response.source_errors.join("; ")
+        else if (response.source_errors && response.source_errors.length) notice = tr("notice.check_failed", {errors: response.source_errors.join("; ")})
         else if (response.message) notice = response.message
-        else if (requested || (hadError && !isTick)) notice = response.first_run ? "Выберите папку, чтобы начать. Сначала покажем файлы, ничего не перемещая." : "Все изменения сохраняются локально."
+        else if (requested || (hadError && !isTick)) notice = response.first_run ? tr("notice.first_run") : tr("notice.saved_locally")
         if (ruleDialog.visible && ruleDialog.awaitingTest && requested && response.operation === "test") {
             ruleDialog.awaitingTest = false
             ruleDialog.tested = !response.error
-            ruleDialog.matchesText = response.error || (response.matches.length ? response.matches.join("\n") : "Совпадений нет. Попробуйте изменить условие.")
+            ruleDialog.matchesText = response.error || (response.matches.length ? response.matches.join("\n") : tr("rule_dialog.no_matches"))
         }
         if (response.first_run) tabs.currentIndex = 4
         else if (wasFirstRun) tabs.currentIndex = 0
@@ -481,12 +505,12 @@ ApplicationWindow {
     FolderDialog {
         id: folders
         title: ({
-            root: "Выберите папку загрузок",
-            source: "Добавьте папку для наблюдения",
-            duplicates: "Где искать дубликаты?",
-            directory: "Выберите папку комплекта",
-            bundle: "Выберите общую папку назначения"
-        })[folderPurpose] || "Выберите папку назначения"
+            root: tr("dialog.folder.root"),
+            source: tr("dialog.folder.source"),
+            duplicates: tr("dialog.folder.duplicates"),
+            directory: tr("dialog.folder.directory"),
+            bundle: tr("dialog.folder.bundle")
+        })[folderPurpose] || tr("dialog.folder.default")
         onAccepted: {
             let path = localPath(selectedFolder)
             if (folderPurpose === "root") { rootField.text = path; rootDirty = true }
@@ -502,73 +526,73 @@ ApplicationWindow {
             else { let value = copy(destinations); value[folderToken] = path; destinations = value }
         }
     }
-    FileDialog { id: importFile; title: "Импорт настроек"; nameFilters: ["Настройки JSON (*.json)"]; onAccepted: importConfirm.open() }
-    FileDialog { id: exportFile; title: "Экспорт настроек"; fileMode: FileDialog.SaveFile; nameFilters: ["Настройки JSON (*.json)"]; defaultSuffix: "json"; onAccepted: send({op: "export", path: localPath(selectedFile)}) }
+    FileDialog { id: importFile; title: tr("dialog.import.title"); nameFilters: [tr("dialog.json_filter")]; onAccepted: importConfirm.open() }
+    FileDialog { id: exportFile; title: tr("dialog.export.title"); fileMode: FileDialog.SaveFile; nameFilters: [tr("dialog.json_filter")]; defaultSuffix: "json"; onAccepted: send({op: "export", path: localPath(selectedFile)}) }
     Sheet {
         id: importConfirm
-        title: "Импортировать настройки?"
+        title: tr("dialog.import_confirm.title")
         ColumnLayout {
             width: parent.width
             spacing: 20
-            Copy { text: "Правила и категории будут заменены после проверки файла. Сортировка переключится в ручной режим — сначала можно будет проверить результат."; wrapMode: Text.Wrap; Layout.fillWidth: true }
-            RowLayout { Layout.alignment: Qt.AlignRight; ActionButton { text: "Отмена"; onClicked: importConfirm.close() } ActionButton { text: "Импортировать"; primary: true; onClicked: { importConfirm.close(); send({op: "import", path: localPath(importFile.selectedFile)}) } } }
+            Copy { text: tr("dialog.import_confirm.body"); wrapMode: Text.Wrap; Layout.fillWidth: true }
+            RowLayout { Layout.alignment: Qt.AlignRight; ActionButton { text: tr("app.cancel"); onClicked: importConfirm.close() } ActionButton { text: tr("dialog.import_confirm.confirm"); primary: true; onClicked: { importConfirm.close(); send({op: "import", path: localPath(importFile.selectedFile)}) } } }
         }
     }
     Sheet {
         id: moveConfirm
-        title: movePlan && movePlan.bundle ? "Перенести комплект?" : "Подтвердить перемещение"
+        title: movePlan && movePlan.bundle ? tr("dialog.move_confirm.bundle_title") : tr("dialog.move_confirm.title")
         ColumnLayout {
             width: parent.width
             spacing: 18
-            Copy { text: movePlan ? "Объектов: " + movePlan.entries.length : ""; Layout.fillWidth: true }
-            ScrollView { implicitWidth: 0; contentWidth: availableWidth; Layout.fillWidth: true; Layout.preferredHeight: Math.min(260, confirmationText.implicitHeight + 20); clip: true; Memo { id: confirmationText; readOnly: true; width: parent.width; text: movePlan ? movePlan.entries.map(row => row.source + "\n→ " + row.destination + (row.copy ? " · другой диск" : "")).join("\n\n") : "" } }
-            RowLayout { Layout.alignment: Qt.AlignRight; ActionButton { text: "Отмена"; onClicked: moveConfirm.close() } ActionButton { text: "Переместить"; primary: true; enabled: !busy && !!movePlan; onClicked: { moveConfirm.close(); send({op: "apply_move", id: movePlan.id}) } } }
+            Copy { text: movePlan ? tr("dialog.move_confirm.count", {count: movePlan.entries.length}) : ""; Layout.fillWidth: true }
+            ScrollView { implicitWidth: 0; contentWidth: availableWidth; Layout.fillWidth: true; Layout.preferredHeight: Math.min(260, confirmationText.implicitHeight + 20); clip: true; Memo { id: confirmationText; readOnly: true; width: parent.width; text: movePlan ? movePlan.entries.map(row => row.source + "\n→ " + row.destination + (row.copy ? tr("dialog.move_confirm.other_drive") : "")).join("\n\n") : "" } }
+            RowLayout { Layout.alignment: Qt.AlignRight; ActionButton { text: tr("app.cancel"); onClicked: moveConfirm.close() } ActionButton { text: tr("queue.move"); primary: true; enabled: !busy && !!movePlan; onClicked: { moveConfirm.close(); send({op: "apply_move", id: movePlan.id}) } } }
         }
     }
     Sheet {
         id: duplicateDialog
-        title: "Дубликаты по содержимому"
+        title: tr("dialog.duplicates.title")
         ColumnLayout {
             width: parent.width
             spacing: 12
-            Copy { text: duplicatePaths.length ? "Найдено копий: " + duplicatePaths.length : "Одинаковых файлов в этой папке не найдено."; Layout.fillWidth: true }
+            Copy { text: duplicatePaths.length ? tr("dialog.duplicates.found", {count: duplicatePaths.length}) : tr("dialog.duplicates.none"); Layout.fillWidth: true }
             Repeater {
                 model: duplicatePaths
                 RowLayout {
                     required property string modelData
                     Layout.fillWidth: true
                     Copy { text: modelData; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                    ActionButton { text: "Открыть папку"; onClicked: Qt.openUrlExternally(folderUrl(modelData.slice(0, modelData.lastIndexOf("/")) || "/")) }
+                    ActionButton { text: tr("dialog.duplicates.open_folder"); onClicked: Qt.openUrlExternally(folderUrl(modelData.slice(0, modelData.lastIndexOf("/")) || "/")) }
                 }
             }
-            ActionButton { text: "Закрыть"; Layout.alignment: Qt.AlignRight; onClicked: duplicateDialog.close() }
+            ActionButton { text: tr("app.close"); Layout.alignment: Qt.AlignRight; onClicked: duplicateDialog.close() }
         }
     }
     Sheet {
         id: undoDialog
-        title: undoRequest && undoRequest.op === "undo_batch" ? "Отменить весь запуск?" : "Отменить перенос комплекта?"
+        title: undoRequest && undoRequest.op === "undo_batch" ? tr("dialog.undo.batch_title") : tr("dialog.undo.bundle_title")
         ColumnLayout {
             width: parent.width
             spacing: 16
-            Small { text: "Файлы вернутся, если они не изменились и исходные пути свободны. Результат появится в истории."; Layout.fillWidth: true }
+            Small { text: tr("dialog.undo.hint"); Layout.fillWidth: true }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
-                ActionButton { text: "Назад"; onClicked: undoDialog.close() }
-                ActionButton { text: "Отменить перенос"; primary: true; enabled: !busy; onClicked: { undoDialog.close(); send(undoRequest) } }
+                ActionButton { text: tr("app.back"); onClicked: undoDialog.close() }
+                ActionButton { text: tr("dialog.undo.confirm"); primary: true; enabled: !busy; onClicked: { undoDialog.close(); send(undoRequest) } }
             }
         }
     }
     Sheet {
         id: autoConfirm
-        title: "Включить автоматическую сортировку?"
+        title: tr("dialog.auto.title")
         ColumnLayout {
             width: parent.width
             spacing: 18
-            Copy { text: "Правила с действием «Переместить» начнут работать сами. Файлы без правила и с действием «Предложить» останутся на разбор."; wrapMode: Text.Wrap; Layout.fillWidth: true }
-            Tag { text: "Подходящих файлов сейчас: " + automaticCandidates.length; fill: window.accentWash; textColor: window.ink }
+            Copy { text: tr("dialog.auto.body"); wrapMode: Text.Wrap; Layout.fillWidth: true }
+            Tag { text: tr("dialog.auto.count", {count: automaticCandidates.length}); fill: window.accentWash; textColor: window.ink }
             ScrollView { implicitWidth: 0; contentWidth: availableWidth; Layout.fillWidth: true; Layout.preferredHeight: Math.min(180, autoPreview.implicitHeight + 20); visible: automaticCandidates.length > 0; clip: true; Memo { id: autoPreview; readOnly: true; width: parent.width; text: automaticCandidates.map(row => row.name + " → " + destinationPath(row.source, row.destination)).join("\n") } }
-            Small { text: "Перемещение начнётся только после минуты без изменений. Отменённые и отложенные файлы автоматически не обрабатываются."; Layout.fillWidth: true }
-            RowLayout { Layout.alignment: Qt.AlignRight; ActionButton { text: "Пока вручную"; onClicked: autoConfirm.close() } ActionButton { text: "Включить авто"; primary: true; onClicked: { autoConfirm.close(); setMode("automatic") } } }
+            Small { text: tr("dialog.auto.hint"); Layout.fillWidth: true }
+            RowLayout { Layout.alignment: Qt.AlignRight; ActionButton { text: tr("dialog.auto.keep_manual"); onClicked: autoConfirm.close() } ActionButton { text: tr("dialog.auto.confirm"); primary: true; onClicked: { autoConfirm.close(); setMode("automatic") } } }
         }
     }
     Sheet {
@@ -576,23 +600,23 @@ ApplicationWindow {
         property int categoryIndex: -1
         property string categoryId: ""
         property bool rebind: false
-        title: categoryIndex < 0 ? "Новая категория" : "Изменить категорию"
+        title: categoryIndex < 0 ? tr("category_dialog.title_new") : tr("category_dialog.title_edit")
         onRejected: pendingDecision = null
         onClosed: rebind = false
         ColumnLayout {
             width: parent.width
             spacing: 12
-            Copy { text: "Название" }
-            Input { id: categoryName; Layout.fillWidth: true; placeholderText: "Например, Скриншоты" }
-            Copy { text: "Папка назначения" }
-            RowLayout { Layout.fillWidth: true; Input { id: categoryFolder; Layout.fillWidth: true; Layout.minimumWidth: 180; placeholderText: "Картинки/Скриншоты" } ActionButton { text: "Выбрать…"; onClicked: chooseFolder("category", "") } }
-            Small { text: "Подпапка входящей папки создаётся при переносе. Для другого диска выберите существующую папку."; Layout.fillWidth: true }
+            Copy { text: tr("category_dialog.name") }
+            Input { id: categoryName; Layout.fillWidth: true; placeholderText: tr("category_dialog.name_placeholder") }
+            Copy { text: tr("category_dialog.folder") }
+            RowLayout { Layout.fillWidth: true; Input { id: categoryFolder; Layout.fillWidth: true; Layout.minimumWidth: 180; placeholderText: tr("category_dialog.folder_placeholder") } ActionButton { text: tr("app.choose"); onClicked: chooseFolder("category", "") } }
+            Small { text: tr("category_dialog.folder_hint"); Layout.fillWidth: true }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
                 Layout.topMargin: 10
-                ActionButton { text: "Отмена"; onClicked: { pendingDecision = null; categoryDialog.close() } }
+                ActionButton { text: tr("app.cancel"); onClicked: { pendingDecision = null; categoryDialog.close() } }
                 ActionButton {
-                    text: "Сохранить категорию"; primary: true; enabled: !busy && categoryName.text.trim().length > 0 && categoryFolder.text.trim().length > 0
+                    text: tr("category_dialog.save"); primary: true; enabled: !busy && categoryName.text.trim().length > 0 && categoryFolder.text.trim().length > 0
                     onClicked: {
                         let value = copy(config), item = {id: categoryDialog.categoryId, name: categoryName.text.trim(), folder: categoryFolder.text.trim()}
                         if (categoryDialog.categoryIndex < 0) value.categories.push(item)
@@ -619,54 +643,54 @@ ApplicationWindow {
         property bool awaitingTest: false
         property string matchesText: ""
         property var scopePaths: [""]
-        title: ruleIndex < 0 ? "Новое правило" : "Изменить правило"
+        title: ruleIndex < 0 ? tr("rule_dialog.title_new") : tr("rule_dialog.title_edit")
         width: Math.min(window.width - 64, 700)
         ColumnLayout {
             width: parent.width
             spacing: 10
-            Copy { text: "Название правила" }
-            Input { id: ruleName; enabled: !busy; Layout.fillWidth: true; placeholderText: "Например, Скриншоты в отдельную папку"; onTextEdited: ruleDialog.tested = false }
+            Copy { text: tr("rule_dialog.name") }
+            Input { id: ruleName; enabled: !busy; Layout.fillWidth: true; placeholderText: tr("rule_dialog.name_placeholder"); onTextEdited: ruleDialog.tested = false }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 16
-                ColumnLayout { Layout.fillWidth: true; Copy { text: "Расширения" } Input { id: extensions; enabled: !busy; Layout.fillWidth: true; placeholderText: "zip, tar.gz"; onTextEdited: ruleDialog.tested = false } }
-                ColumnLayout { Layout.fillWidth: true; Copy { text: "Шаблон имени" } Input { id: pattern; enabled: !busy; Layout.fillWidth: true; placeholderText: "Screenshot*"; onTextEdited: ruleDialog.tested = false } }
+                ColumnLayout { Layout.fillWidth: true; Copy { text: tr("rule_dialog.extensions") } Input { id: extensions; enabled: !busy; Layout.fillWidth: true; placeholderText: "zip, tar.gz"; onTextEdited: ruleDialog.tested = false } }
+                ColumnLayout { Layout.fillWidth: true; Copy { text: tr("rule_dialog.pattern") } Input { id: pattern; enabled: !busy; Layout.fillWidth: true; placeholderText: "Screenshot*"; onTextEdited: ruleDialog.tested = false } }
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 12
-                Copy { text: "Домен сайта" }
-                Input { id: ruleDomain; enabled: !busy; Layout.fillWidth: true; placeholderText: "Например, github.com (необязательно)"; onTextEdited: ruleDialog.tested = false }
+                Copy { text: tr("rule_dialog.domain") }
+                Input { id: ruleDomain; enabled: !busy; Layout.fillWidth: true; placeholderText: tr("rule_dialog.domain_placeholder"); onTextEdited: ruleDialog.tested = false }
             }
-            Small { text: "Пустое поле — любое значение. Если заполнено несколько полей, должны совпасть все. * заменяет любой текст, ? — один символ."; Layout.fillWidth: true }
+            Small { text: tr("rule_dialog.condition_hint"); Layout.fillWidth: true }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 16
-                ColumnLayout { Layout.fillWidth: true; Copy { text: "Куда переместить" } Select { id: ruleCategory; enabled: !busy; Layout.fillWidth: true; model: config.categories; textRole: "name"; onActivated: { ruleDialog.tested = false; ruleDialog.selectedCategoryId = config.categories[currentIndex] ? config.categories[currentIndex].id : "" } } }
-                ColumnLayout { Layout.fillWidth: true; Copy { text: "Действие" } Select { id: ruleAction; enabled: !busy; Layout.fillWidth: true; model: ["Переместить", "Предложить"] } }
+                ColumnLayout { Layout.fillWidth: true; Copy { text: tr("rule_dialog.category") } Select { id: ruleCategory; enabled: !busy; Layout.fillWidth: true; model: config.categories; textRole: "name"; onActivated: { ruleDialog.tested = false; ruleDialog.selectedCategoryId = config.categories[currentIndex] ? config.categories[currentIndex].id : "" } } }
+                ColumnLayout { Layout.fillWidth: true; Copy { text: tr("rule_dialog.action") } Select { id: ruleAction; enabled: !busy; Layout.fillWidth: true; model: [tr("rules.action_move"), tr("rules.action_suggest")] } }
             }
-            Check { id: ruleActive; text: "Правило активно"; enabled: !busy }
-            Check { id: ruleSeasons; text: "Создавать папки по сезонам (S02E03 → Сезон 02)"; enabled: !busy }
+            Check { id: ruleActive; text: tr("rule_dialog.active"); enabled: !busy }
+            Check { id: ruleSeasons; text: tr("rule_dialog.seasons"); enabled: !busy }
             RowLayout {
                 Layout.fillWidth: true
                 visible: additionalSources.length > 0 || ruleScope.currentIndex > 0
-                Copy { text: "Применять к папке" }
+                Copy { text: tr("rule_dialog.scope") }
                 Select {
                     id: ruleScope
                     Layout.fillWidth: true
                     enabled: !busy
-                    model: ruleDialog.scopePaths.map(path => path || "Все папки")
+                    model: ruleDialog.scopePaths.map(path => path || tr("rule_dialog.all_folders"))
                     onActivated: ruleDialog.tested = false
                 }
             }
-            Small { text: "Первое совпадение побеждает. Новое правило добавляется в начало. «Предложить» всегда требует подтверждения."; Layout.fillWidth: true }
-            RowLayout { Layout.fillWidth: true; ActionButton { text: ruleDialog.awaitingTest ? "Проверяю…" : "Проверить совпадения"; enabled: !busy; onClicked: { ruleDialog.awaitingTest = true; send({op: "test", condition: conditionFromEditor(), source: ruleDialog.scopePaths[ruleScope.currentIndex] || null}) } } Small { text: ruleDialog.tested ? "Условие проверено" : "Проверьте перед сохранением"; color: ruleDialog.tested ? window.success : window.muted; Layout.fillWidth: true } }
-            ScrollView { implicitWidth: 0; contentWidth: availableWidth; Layout.fillWidth: true; Layout.preferredHeight: 92; clip: true; Memo { width: parent.width; readOnly: true; text: ruleDialog.matchesText; placeholderText: "Здесь появятся файлы, подходящие под условие." } }
+            Small { text: tr("rule_dialog.priority_hint"); Layout.fillWidth: true }
+            RowLayout { Layout.fillWidth: true; ActionButton { text: ruleDialog.awaitingTest ? tr("rule_dialog.testing") : tr("rule_dialog.test"); enabled: !busy; onClicked: { ruleDialog.awaitingTest = true; send({op: "test", condition: conditionFromEditor(), source: ruleDialog.scopePaths[ruleScope.currentIndex] || null}) } } Small { text: ruleDialog.tested ? tr("rule_dialog.tested") : tr("rule_dialog.test_required"); color: ruleDialog.tested ? window.success : window.muted; Layout.fillWidth: true } }
+            ScrollView { implicitWidth: 0; contentWidth: availableWidth; Layout.fillWidth: true; Layout.preferredHeight: 92; clip: true; Memo { width: parent.width; readOnly: true; text: ruleDialog.matchesText; placeholderText: tr("rule_dialog.matches_placeholder") } }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
-                ActionButton { text: "Отмена"; onClicked: ruleDialog.close() }
+                ActionButton { text: tr("app.cancel"); onClicked: ruleDialog.close() }
                 ActionButton {
-                    text: "Сохранить правило"; primary: true
+                    text: tr("rule_dialog.save"); primary: true
                     enabled: ruleDialog.tested && !busy && config.categories.length > 0 && ruleName.text.trim().length > 0
                     onClicked: {
                         let value = copy(config)
@@ -683,31 +707,31 @@ ApplicationWindow {
     }
     Sheet {
         id: exclusionDialog
-        title: "Новое исключение"
+        title: tr("dialog.exclusion.title")
         ColumnLayout {
             width: parent.width
             spacing: 12
-            Small { text: "Совпавшие файлы останутся на месте и не попадут в очередь. Исключения проверяются первыми."; Layout.fillWidth: true }
-            Copy { text: "Расширения" }
+            Small { text: tr("dialog.exclusion.hint"); Layout.fillWidth: true }
+            Copy { text: tr("rule_dialog.extensions") }
             Input { id: exclusionExt; Layout.fillWidth: true; placeholderText: "bak, log" }
-            Copy { text: "Шаблон имени" }
+            Copy { text: tr("rule_dialog.pattern") }
             Input { id: exclusionPattern; Layout.fillWidth: true; placeholderText: "keep-*" }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
-                ActionButton { text: "Отмена"; onClicked: exclusionDialog.close() }
-                ActionButton { text: "Добавить исключение"; primary: true; enabled: exclusionExt.text.trim().length > 0 || exclusionPattern.text.trim().length > 0; onClicked: { let value = copy(config); value.exclusions.push({extensions: exclusionExt.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length), pattern: exclusionPattern.text}); exclusionDialog.close(); saveConfig(value) } }
+                ActionButton { text: tr("app.cancel"); onClicked: exclusionDialog.close() }
+                ActionButton { text: tr("dialog.exclusion.add"); primary: true; enabled: exclusionExt.text.trim().length > 0 || exclusionPattern.text.trim().length > 0; onClicked: { let value = copy(config); value.exclusions.push({extensions: exclusionExt.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length), pattern: exclusionPattern.text}); exclusionDialog.close(); saveConfig(value) } }
             }
         }
     }
     Sheet {
         id: aboutDialog
-        title: "О приложении"
+        title: tr("app.about")
         ColumnLayout {
             width: parent.width
             spacing: 16
-            Copy { text: "Загрузки на разбор · " + Qt.application.version; font.bold: true }
-            Small { text: "Файлы обрабатываются на вашем компьютере. Данные и история не отправляются в интернет.\n\nGPL-3.0-only. Программа предоставляется без гарантий."; Layout.fillWidth: true }
-            RowLayout { Layout.fillWidth: true; ActionButton { text: "Исходный код ↗"; onClicked: Qt.openUrlExternally("https://github.com/skyarse/Disassembly-downloads") } Item { Layout.fillWidth: true } ActionButton { text: "Закрыть"; onClicked: aboutDialog.close() } }
+            Copy { text: tr("app.name") + " · " + Qt.application.version; font.bold: true }
+            Small { text: tr("app.about_body"); Layout.fillWidth: true }
+            RowLayout { Layout.fillWidth: true; ActionButton { text: tr("app.source_code"); onClicked: Qt.openUrlExternally("https://github.com/skyarse/Disassembly-downloads") } Item { Layout.fillWidth: true } ActionButton { text: tr("app.close"); onClicked: aboutDialog.close() } }
         }
     }
 
@@ -733,10 +757,10 @@ ApplicationWindow {
                         Layout.bottomMargin: 28
                         spacing: 12
                         Rectangle { Layout.preferredWidth: 40; Layout.preferredHeight: 40; radius: 12; color: window.accent; LineIcon { anchors.centerIn: parent; symbol: "download"; ink: "#50320a" } }
-                        Copy { text: "Загрузки\nна разбор"; font.pixelSize: 16; font.bold: true; lineHeight: 1.15; Layout.fillWidth: true }
+                        Copy { text: tr("app.brand_multiline"); font.pixelSize: 16; font.bold: true; lineHeight: 1.15; Layout.fillWidth: true }
                     }
                     Repeater {
-                        model: [{title: "Очередь", icon: "queue"}, {title: "Правила", icon: "rules"}, {title: "Категории", icon: "folder"}, {title: "История", icon: "history"}, {title: "Настройки", icon: "settings"}]
+                        model: [{title: tr("nav.queue"), icon: "queue"}, {title: tr("nav.rules"), icon: "rules"}, {title: tr("nav.categories"), icon: "folder"}, {title: tr("nav.history"), icon: "history"}, {title: tr("nav.settings"), icon: "settings"}]
                         Button {
                             id: nav
                             required property var modelData
@@ -759,11 +783,11 @@ ApplicationWindow {
                     }
                     Item { Layout.fillHeight: true }
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: window.lineColor; Layout.bottomMargin: 8 }
-                    Small { text: appState.first_run ? "ПАПКА НЕ НАСТРОЕНА" : "ПАПКА ЗАГРУЗОК"; font.pixelSize: 10; font.letterSpacing: 1; Layout.fillWidth: true }
+                    Small { text: appState.first_run ? tr("sidebar.folder_unconfigured") : tr("sidebar.folder_configured"); font.pixelSize: 10; font.letterSpacing: 1; Layout.fillWidth: true }
                     Copy { text: basename(config.root); font.pixelSize: 13; elide: Text.ElideMiddle; Layout.fillWidth: true }
-                    Small { text: "Локально · без облака"; font.pixelSize: 11; Layout.fillWidth: true; Layout.topMargin: 8 }
+                    Small { text: tr("app.local_note"); font.pixelSize: 11; Layout.fillWidth: true; Layout.topMargin: 8 }
                     Button {
-                        text: "О приложении"
+                        text: tr("app.about")
                         Layout.fillWidth: true
                         implicitHeight: 32
                         contentItem: Small { text: parent.text; verticalAlignment: Text.AlignVCenter }
@@ -788,10 +812,10 @@ ApplicationWindow {
                         Small { text: pageHints[tabs.currentIndex]; Layout.fillWidth: true }
                     }
                     BusyIndicator { visible: busy; running: busy; Layout.preferredWidth: 25; Layout.preferredHeight: 25 }
-                    Tag { text: appState.first_run ? "Настройка" : mode === "automatic" ? "Автоматически" : mode === "paused" ? "Пауза" : "Вручную"; textColor: mode === "automatic" ? window.success : window.muted; fill: window.cardColor }
+                    Tag { text: appState.first_run ? tr("mode.setup") : mode === "automatic" ? tr("mode.automatic") : mode === "paused" ? tr("mode.paused") : tr("mode.manual"); textColor: mode === "automatic" ? window.success : window.muted; fill: window.cardColor }
                     ActionButton {
                         objectName: "modeButton"
-                        text: mode === "automatic" ? "Ⅱ  Пауза" : mode === "paused" ? "Продолжить" : "Включить авто"
+                        text: mode === "automatic" ? tr("mode.btn.pause") : mode === "paused" ? tr("mode.btn.resume") : tr("mode.btn.enable_auto")
                         primary: mode !== "automatic"
                         enabled: !appState.first_run && (!busy || (mode === "automatic" && pendingOperation !== "set_mode"))
                         onClicked: mode === "automatic" ? setMode("paused") : requestAutomatic()
@@ -806,25 +830,25 @@ ApplicationWindow {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 10
-                            ActionButton { text: "↻  Обновить"; enabled: !busy; onClicked: send({op: "scan"}) }
-                            ActionButton { text: "Вернуть отложенные"; enabled: !busy; onClicked: send({op: "show_deferred"}) }
+                            ActionButton { text: tr("queue.refresh"); enabled: !busy; onClicked: send({op: "scan"}) }
+                            ActionButton { text: tr("queue.show_deferred"); enabled: !busy; onClicked: send({op: "show_deferred"}) }
                             Item { Layout.fillWidth: true }
-                            ActionButton { text: "Перенести (" + Object.keys(selected).length + ")"; primary: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: confirmMove(queueRows.filter(row => selected[row.id])) }
+                            ActionButton { text: tr("queue.move_selected", {count: Object.keys(selected).length}); primary: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: confirmMove(queueRows.filter(row => selected[row.id])) }
                         }
                         RowLayout {
                             Layout.fillWidth: true
-                            ActionButton { text: "Добавить папку комплекта…"; enabled: !busy && !appState.first_run; onClicked: chooseFolder("directory", "") }
+                            ActionButton { text: tr("queue.add_bundle"); enabled: !busy && !appState.first_run; onClicked: chooseFolder("directory", "") }
                             ActionButton {
-                                text: "Перенести как комплект…"
+                                text: tr("queue.move_bundle")
                                 enabled: !busy && Object.keys(selected).length > 1
                                 onClicked: {
                                     bundleRows = queueRows.filter(row => selected[row.id])
-                                    if (bundleRows.some(row => row.source !== bundleRows[0].source)) { notice = "Выберите файлы из одной входящей папки."; return }
+                                    if (bundleRows.some(row => row.source !== bundleRows[0].source)) { notice = tr("notice.same_source_bundle"); return }
                                     chooseFolder("bundle", "", bundleRows[0].source)
                                 }
                             }
                         }
-                        Tag { visible: waitingCount > 0; text: "Автоочередь: " + waitingCount + " · ожидают готовности или следующей проверки"; fill: window.accentWash; textColor: window.ink }
+                        Tag { visible: waitingCount > 0; text: tr("queue.auto_waiting", {count: waitingCount}); fill: window.accentWash; textColor: window.ink }
                         ListView {
                             id: queueList
                             objectName: "queueList"
@@ -841,7 +865,7 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 12
-                                    Check { enabled: modelData.ready && !busy; checked: !!selected[modelData.id]; onToggled: select(modelData, checked); Accessible.name: "Выбрать " + modelData.name }
+                                    Check { enabled: modelData.ready && !busy; checked: !!selected[modelData.id]; onToggled: select(modelData, checked); Accessible.name: tr("queue.select_file", {name: modelData.name}) }
                                     Rectangle {
                                         Layout.preferredWidth: 42; Layout.preferredHeight: 44; radius: 9; color: window.accentWash
                                         Copy { anchors.centerIn: parent; text: String(modelData.name).split(".").pop().slice(0, 4).toUpperCase(); color: window.dark ? window.accent : "#a16b19"; font.pixelSize: 10; font.bold: true }
@@ -852,11 +876,11 @@ ApplicationWindow {
                                         spacing: 5
                                         Copy { text: modelData.name; font.bold: true; Layout.fillWidth: true; elide: Text.ElideMiddle }
                                         Small { text: modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap }
-                                        Small { text: "Источник: " + modelData.origin_host; visible: !!(modelData.origin_host || "").length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
+                                        Small { text: tr("queue.origin", {host: modelData.origin_host}); visible: !!(modelData.origin_host || "").length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: (modelData.companions || []).join(", "); visible: !!(modelData.companions || []).length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: modelData.source; visible: additionalSources.length > 0; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
                                     }
-                                    Small { text: modelData.directory ? "Папка" : sizeLabel(modelData.size) }
+                                    Small { text: modelData.directory ? tr("queue.folder_badge") : sizeLabel(modelData.size) }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
@@ -867,22 +891,22 @@ ApplicationWindow {
                                         model: config.categories
                                         textRole: "name"
                                         currentIndex: config.categories.findIndex(category => category.folder === target(modelData))
-                                        displayText: currentIndex >= 0 ? config.categories[currentIndex].name : "Выберите категорию"
+                                        displayText: currentIndex >= 0 ? config.categories[currentIndex].name : tr("queue.choose_category")
                                         enabled: !busy
                                         onActivated: { let value = copy(destinations); value[modelData.id] = config.categories[currentIndex].folder; destinations = value }
                                     }
-                                    Small { text: target(modelData) ? destinationPath(modelData.source, target(modelData)) : "Папка назначения не выбрана"; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
-                                    ActionButton { text: "Другая папка…"; enabled: !busy; onClicked: chooseFolder("target", modelData.id, modelData.source) }
+                                    Small { text: target(modelData) ? destinationPath(modelData.source, target(modelData)) : tr("queue.no_destination"); Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
+                                    ActionButton { text: tr("queue.other_folder"); enabled: !busy; onClicked: chooseFolder("target", modelData.id, modelData.source) }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 10
-                                    ActionButton { text: "Создать правило"; enabled: !busy && !modelData.directory && !!target(modelData); onClicked: ruleFromDecision(modelData) }
-                                    ActionButton { text: "Источник ↗"; visible: !!(modelData.origin_page || modelData.origin_file); onClicked: Qt.openUrlExternally(modelData.origin_page || modelData.origin_file) }
-                                    ActionButton { text: "Дубликаты…"; enabled: !busy && modelData.ready && !modelData.directory; onClicked: chooseFolder("duplicates", modelData.id, modelData.source) }
+                                    ActionButton { text: tr("queue.create_rule"); enabled: !busy && !modelData.directory && !!target(modelData); onClicked: ruleFromDecision(modelData) }
+                                    ActionButton { text: tr("queue.open_origin"); visible: !!(modelData.origin_page || modelData.origin_file); onClicked: Qt.openUrlExternally(modelData.origin_page || modelData.origin_file) }
+                                    ActionButton { text: tr("queue.duplicates"); enabled: !busy && modelData.ready && !modelData.directory; onClicked: chooseFolder("duplicates", modelData.id, modelData.source) }
                                     Item { Layout.fillWidth: true }
-                                    ActionButton { text: "Отложить"; enabled: !busy; onClicked: send({op: "defer", id: modelData.id}) }
-                                    ActionButton { text: "Переместить"; primary: true; enabled: !busy && modelData.ready && !!target(modelData); onClicked: confirmMove([modelData]) }
+                                    ActionButton { text: tr("queue.defer"); enabled: !busy; onClicked: send({op: "defer", id: modelData.id}) }
+                                    ActionButton { text: tr("queue.move"); primary: true; enabled: !busy && modelData.ready && !!target(modelData); onClicked: confirmMove([modelData]) }
                                 }
                             }
                             ColumnLayout {
@@ -891,14 +915,14 @@ ApplicationWindow {
                                 spacing: 14
                                 visible: queueList.count === 0
                                 Rectangle { Layout.alignment: Qt.AlignHCenter; width: 72; height: 72; radius: 22; color: window.accentWash; LineIcon { anchors.centerIn: parent; width: 32; height: 32; symbol: "queue"; ink: window.dark ? window.accent : "#b47b1e" } }
-                                Heading { text: mode === "automatic" ? "На разборе ничего нет" : "Очередь пока пуста"; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
-                                Small { text: mode === "automatic" ? "Знакомые файлы разберутся по правилам. Здесь появятся только те, которым нужно ваше решение." : "Добавьте файлы в выбранную папку. Незавершённые загрузки и исключения сюда не попадут."; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+                                Heading { text: mode === "automatic" ? tr("queue.empty.auto_title") : tr("queue.empty.manual_title"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+                                Small { text: mode === "automatic" ? tr("queue.empty.auto_hint") : tr("queue.empty.manual_hint"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
                             }
                         }
                     }
                     ColumnLayout {
                         spacing: 16
-                        RowLayout { Layout.fillWidth: true; Small { text: "Сверху — более точные правила. Работает первое совпадение."; Layout.fillWidth: true } ActionButton { text: "+  Новое правило"; primary: true; enabled: !busy && config.categories.length > 0; onClicked: editRule(-1, null) } }
+                        RowLayout { Layout.fillWidth: true; Small { text: tr("rules.hint"); Layout.fillWidth: true } ActionButton { text: tr("rules.new"); primary: true; enabled: !busy && config.categories.length > 0; onClicked: editRule(-1, null) } }
                         ListView {
                             id: rulesList
                             Layout.fillWidth: true
@@ -915,16 +939,16 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 12
-                                    Check { checked: modelData.active; enabled: !busy; onToggled: { let value = copy(config); value.rules[index].active = checked; saveConfig(value) } Accessible.name: "Активировать " + modelData.name }
+                                    Check { checked: modelData.active; enabled: !busy; onToggled: { let value = copy(config); value.rules[index].active = checked; saveConfig(value) } Accessible.name: tr("rules.activate", {name: modelData.name}) }
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
                                         spacing: 5
                                         Copy { text: (index + 1) + ". " + modelData.name; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
-                                        Small { text: (modelData.condition.pattern || "Любое имя") + " · " + (modelData.condition.extensions.length ? modelData.condition.extensions.map(ext => "." + ext).join(", ") : "любое расширение") + (modelData.condition.domain ? " · " + modelData.condition.domain : ""); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
+                                        Small { text: (modelData.condition.pattern || tr("rules.any_name")) + " · " + (modelData.condition.extensions.length ? modelData.condition.extensions.map(ext => "." + ext).join(", ") : tr("rules.any_ext")) + (modelData.condition.domain ? " · " + modelData.condition.domain : ""); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small {
                                             readonly property bool missingSource: !!modelData.source && !sourcePaths.includes(modelData.source)
-                                            text: missingSource ? "Папка не отслеживается: " + modelData.source : (modelData.source || "")
+                                            text: missingSource ? tr("rules.missing_source", {path: modelData.source}) : (modelData.source || "")
                                             color: missingSource ? window.danger : window.muted
                                             visible: !!modelData.source
                                             Layout.fillWidth: true
@@ -932,24 +956,24 @@ ApplicationWindow {
                                             maximumLineCount: 1
                                         }
                                     }
-                                    Tag { text: modelData.action === "move" ? "Переместить" : "Предложить"; fill: modelData.action === "move" ? window.accentWash : window.sideColor; textColor: window.ink }
+                                    Tag { text: modelData.action === "move" ? tr("rules.action_move") : tr("rules.action_suggest"); fill: modelData.action === "move" ? window.accentWash : window.sideColor; textColor: window.ink }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 8
-                                    Small { text: "→ " + ((config.categories.find(category => category.id === modelData.category_id) || {}).folder || "Категория не найдена"); Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
-                                    ActionButton { text: "↑"; compact: true; enabled: !busy && index > 0; Accessible.name: "Поднять правило"; onClicked: { let value = copy(config), rule = value.rules.splice(index, 1)[0]; value.rules.splice(index - 1, 0, rule); saveConfig(value) } }
-                                    ActionButton { text: "↓"; compact: true; enabled: !busy && index + 1 < config.rules.length; Accessible.name: "Опустить правило"; onClicked: { let value = copy(config), rule = value.rules.splice(index, 1)[0]; value.rules.splice(index + 1, 0, rule); saveConfig(value) } }
-                                    ActionButton { text: "Изменить"; enabled: !busy; onClicked: editRule(index, modelData) }
-                                    ActionButton { text: "Удалить"; destructive: true; enabled: !busy; onClicked: { let value = copy(config); value.rules.splice(index, 1); saveConfig(value) } }
+                                    Small { text: "→ " + ((config.categories.find(category => category.id === modelData.category_id) || {}).folder || tr("rules.category_missing")); Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
+                                    ActionButton { text: "↑"; compact: true; enabled: !busy && index > 0; Accessible.name: tr("rules.move_up"); onClicked: { let value = copy(config), rule = value.rules.splice(index, 1)[0]; value.rules.splice(index - 1, 0, rule); saveConfig(value) } }
+                                    ActionButton { text: "↓"; compact: true; enabled: !busy && index + 1 < config.rules.length; Accessible.name: tr("rules.move_down"); onClicked: { let value = copy(config), rule = value.rules.splice(index, 1)[0]; value.rules.splice(index + 1, 0, rule); saveConfig(value) } }
+                                    ActionButton { text: tr("app.edit"); enabled: !busy; onClicked: editRule(index, modelData) }
+                                    ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy; onClicked: { let value = copy(config); value.rules.splice(index, 1); saveConfig(value) } }
                                 }
                             }
-                            Small { anchors.centerIn: parent; width: parent.width - 48; horizontalAlignment: Text.AlignHCenter; visible: rulesList.count === 0; text: "Добавьте первое правило. До этого файлы останутся на месте." }
+                            Small { anchors.centerIn: parent; width: parent.width - 48; horizontalAlignment: Text.AlignHCenter; visible: rulesList.count === 0; text: tr("rules.empty") }
                         }
                     }
                     ColumnLayout {
                         spacing: 16
-                        RowLayout { Layout.fillWidth: true; Small { text: "Каждая категория — название и папка назначения."; Layout.fillWidth: true } ActionButton { text: "+  Новая категория"; primary: true; enabled: !busy; onClicked: { categoryDialog.categoryIndex = -1; categoryDialog.categoryId = "category-" + Date.now(); categoryName.text = ""; categoryFolder.text = ""; categoryDialog.open() } } }
+                        RowLayout { Layout.fillWidth: true; Small { text: tr("categories.hint"); Layout.fillWidth: true } ActionButton { text: tr("categories.new"); primary: true; enabled: !busy; onClicked: { categoryDialog.categoryIndex = -1; categoryDialog.categoryId = "category-" + Date.now(); categoryName.text = ""; categoryFolder.text = ""; categoryDialog.open() } } }
                         ListView {
                             id: categoriesList
                             Layout.fillWidth: true
@@ -968,17 +992,17 @@ ApplicationWindow {
                                     spacing: 14
                                     Rectangle { Layout.preferredWidth: 44; Layout.preferredHeight: 44; radius: 11; color: window.accentWash; LineIcon { anchors.centerIn: parent; symbol: "folder"; ink: window.dark ? window.accent : "#aa7215" } }
                                     ColumnLayout { Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 5; Heading { text: modelData.name; Layout.fillWidth: true; elide: Text.ElideRight } Small { text: modelData.folder; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 } }
-                                    ActionButton { text: "Изменить"; enabled: !busy; onClicked: { categoryDialog.categoryIndex = index; categoryDialog.categoryId = modelData.id; categoryName.text = modelData.name; categoryFolder.text = modelData.folder; categoryDialog.open() } }
-                                    ActionButton { text: "Удалить"; destructive: true; enabled: !busy && !config.rules.some(rule => rule.category_id === modelData.id); onClicked: { let value = copy(config); value.categories.splice(index, 1); saveConfig(value) } }
+                                    ActionButton { text: tr("app.edit"); enabled: !busy; onClicked: { categoryDialog.categoryIndex = index; categoryDialog.categoryId = modelData.id; categoryName.text = modelData.name; categoryFolder.text = modelData.folder; categoryDialog.open() } }
+                                    ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy && !config.rules.some(rule => rule.category_id === modelData.id); onClicked: { let value = copy(config); value.categories.splice(index, 1); saveConfig(value) } }
                                 }
                             }
                         }
-                        Small { text: "Используемую категорию можно удалить после изменения связанных с ней правил."; Layout.fillWidth: true }
+                        Small { text: tr("categories.in_use_hint"); Layout.fillWidth: true }
                     }
                     ColumnLayout {
                         spacing: 16
-                        Input { id: historyFilter; Layout.fillWidth: true; placeholderText: "Поиск по имени и пути"; Accessible.name: "Поиск в истории" }
-                        Small { text: "Последние 500 операций. Отмена доступна, если файл не изменён, а исходное место свободно."; Layout.fillWidth: true }
+                        Input { id: historyFilter; Layout.fillWidth: true; placeholderText: tr("history.search"); Accessible.name: tr("history.search_a11y") }
+                        Small { text: tr("history.hint"); Layout.fillWidth: true }
                         ListView {
                             id: historyList
                             Layout.fillWidth: true
@@ -1006,7 +1030,7 @@ ApplicationWindow {
                                         Small { text: modelData.message; visible: !!modelData.message; color: modelData.state === "error" || modelData.state === "needs_review" ? window.danger : window.muted; Layout.fillWidth: true }
                                     }
                                     ActionButton {
-                                        text: modelData.group_size > 1 ? "Отменить комплект" : "Отменить"
+                                        text: modelData.group_size > 1 ? tr("history.undo_bundle") : tr("history.undo")
                                         enabled: !busy && modelData.state === "moved"
                                         onClicked: {
                                             let command = {op: "undo", id: modelData.id}
@@ -1018,11 +1042,11 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     visible: !!modelData.batch && historyRows.findIndex(entry => entry.batch === modelData.batch && entry.state === "moved") === index
-                                    Small { text: "Запуск " + modelData.batch; Layout.fillWidth: true }
-                                    ActionButton { text: "Отменить запуск…"; enabled: !busy; onClicked: { undoRequest = {op: "undo_batch", id: modelData.batch}; undoDialog.open() } }
+                                    Small { text: tr("history.batch", {id: modelData.batch}); Layout.fillWidth: true }
+                                    ActionButton { text: tr("history.undo_batch"); enabled: !busy; onClicked: { undoRequest = {op: "undo_batch", id: modelData.batch}; undoDialog.open() } }
                                 }
                             }
-                            ColumnLayout { anchors.centerIn: parent; width: Math.min(parent.width - 48, 420); spacing: 12; visible: historyList.count === 0; LineIcon { Layout.alignment: Qt.AlignHCenter; width: 38; height: 38; symbol: "history" } Heading { text: "История начнётся с первого переноса"; horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true; wrapMode: Text.Wrap } Small { text: "Здесь будут исходный и конечный путь, результат и кнопка отмены."; horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true } }
+                            ColumnLayout { anchors.centerIn: parent; width: Math.min(parent.width - 48, 420); spacing: 12; visible: historyList.count === 0; LineIcon { Layout.alignment: Qt.AlignHCenter; width: 38; height: 38; symbol: "history" } Heading { text: tr("history.empty_title"); horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true; wrapMode: Text.Wrap } Small { text: tr("history.empty_hint"); horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true } }
                         }
                     }
                     ScrollView {
@@ -1036,31 +1060,31 @@ ApplicationWindow {
                             spacing: 16
                             Card {
                                 Layout.fillWidth: true
-                                Heading { text: "Папка загрузок" }
-                                Small { text: appState.first_run ? "Выберите папку. Сначала покажем её содержимое в предпросмотре — файлы останутся на месте." : "Проверяется верхний уровень папки. Подпапки назначения не просматриваются."; Layout.fillWidth: true }
+                                Heading { text: tr("settings.folder_title") }
+                                Small { text: appState.first_run ? tr("settings.folder_first_run") : tr("settings.folder_hint"); Layout.fillWidth: true }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 10
-                                    Input { id: rootField; objectName: "rootField"; enabled: !busy; Layout.fillWidth: true; Layout.minimumWidth: 160; placeholderText: "Выберите папку загрузок"; onTextEdited: rootDirty = true; Accessible.name: "Папка загрузок" }
-                                    ActionButton { id: chooseRootButton; objectName: "chooseRootButton"; text: "Выбрать…"; enabled: !busy; onClicked: chooseFolder("root", "") }
-                                    ActionButton { id: saveRootButton; objectName: "saveRootButton"; text: "Сохранить"; primary: true; enabled: !busy && rootField.text.length > 0; onClicked: { let value = copy(config); value.root = rootField.text; saveConfig(value) } }
+                                    Input { id: rootField; objectName: "rootField"; enabled: !busy; Layout.fillWidth: true; Layout.minimumWidth: 160; placeholderText: tr("settings.folder_placeholder"); onTextEdited: rootDirty = true; Accessible.name: tr("settings.folder_title") }
+                                    ActionButton { id: chooseRootButton; objectName: "chooseRootButton"; text: tr("app.choose"); enabled: !busy; onClicked: chooseFolder("root", "") }
+                                    ActionButton { id: saveRootButton; objectName: "saveRootButton"; text: tr("app.save"); primary: true; enabled: !busy && rootField.text.length > 0; onClicked: { let value = copy(config); value.root = rootField.text; saveConfig(value) } }
                                 }
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Check { text: "Авторазбор"; enabled: !busy && !appState.first_run; checked: config.root_automatic; onToggled: updateSource(-1, "root_automatic", checked) }
-                                    Check { text: "Только новые файлы"; enabled: !busy && !appState.first_run; checked: !!config.only_new; onToggled: updateSource(-1, "only_new", checked) }
+                                    Check { text: tr("settings.auto_sort"); enabled: !busy && !appState.first_run; checked: config.root_automatic; onToggled: updateSource(-1, "root_automatic", checked) }
+                                    Check { text: tr("settings.only_new_long"); enabled: !busy && !appState.first_run; checked: !!config.only_new; onToggled: updateSource(-1, "only_new", checked) }
                                 }
-                                Small { text: "Папку назначения можно указать во вкладке «Категории», в том числе на другом диске."; Layout.fillWidth: true }
+                                Small { text: tr("settings.external_hint"); Layout.fillWidth: true }
                             }
                             Card {
                                 Layout.fillWidth: true
                                 visible: !appState.first_run
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Heading { text: "Дополнительные папки"; Layout.fillWidth: true }
-                                    ActionButton { text: "+  Добавить папку"; enabled: !busy; onClicked: chooseFolder("source", "") }
+                                    Heading { text: tr("settings.extra_folders"); Layout.fillWidth: true }
+                                    ActionButton { text: tr("settings.add_folder"); enabled: !busy; onClicked: chooseFolder("source", "") }
                                 }
-                                Small { text: "Для каждой папки можно включить авторазбор. Общая пауза действует на все папки. «Только новые» оставляет файлы, уже лежащие в папке, на ручной разбор."; Layout.fillWidth: true }
+                                Small { text: tr("settings.extra_hint"); Layout.fillWidth: true }
                                 Repeater {
                                     model: additionalSources
                                     ColumnLayout {
@@ -1072,11 +1096,11 @@ ApplicationWindow {
                                         Copy { text: modelData.path; font.bold: true; Layout.fillWidth: true; elide: Text.ElideMiddle }
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            Check { text: "Авторазбор"; enabled: !busy; checked: modelData.automatic; onToggled: updateSource(index, "automatic", checked) }
-                                            Check { text: "Только новые"; enabled: !busy; checked: modelData.only_new; onToggled: updateSource(index, "only_new", checked) }
+                                            Check { text: tr("settings.auto_sort"); enabled: !busy; checked: modelData.automatic; onToggled: updateSource(index, "automatic", checked) }
+                                            Check { text: tr("settings.only_new"); enabled: !busy; checked: modelData.only_new; onToggled: updateSource(index, "only_new", checked) }
                                             Item { Layout.fillWidth: true }
                                             ActionButton {
-                                                text: "Убрать"
+                                                text: tr("app.remove")
                                                 enabled: !busy
                                                 onClicked: {
                                                     let value = copy(config)
@@ -1090,36 +1114,36 @@ ApplicationWindow {
                             }
                             Card {
                                 Layout.fillWidth: true
-                                Heading { text: "Как разбирать файлы" }
+                                Heading { text: tr("settings.mode_title") }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 10
-                                    ActionButton { text: "Вручную"; primary: mode === "manual"; enabled: !busy && !appState.first_run; onClicked: setMode("manual") }
-                                    ActionButton { text: "Автоматически"; primary: mode === "automatic"; enabled: !busy && !appState.first_run; onClicked: requestAutomatic() }
-                                    ActionButton { text: "Пауза"; primary: mode === "paused"; enabled: !appState.first_run && mode !== "manual" && pendingOperation !== "set_mode"; onClicked: setMode("paused") }
+                                    ActionButton { text: tr("mode.manual"); primary: mode === "manual"; enabled: !busy && !appState.first_run; onClicked: setMode("manual") }
+                                    ActionButton { text: tr("mode.automatic"); primary: mode === "automatic"; enabled: !busy && !appState.first_run; onClicked: requestAutomatic() }
+                                    ActionButton { text: tr("mode.paused"); primary: mode === "paused"; enabled: !appState.first_run && mode !== "manual" && pendingOperation !== "set_mode"; onClicked: setMode("paused") }
                                 }
-                                Small { text: "В автоматическом режиме знакомые файлы с действием «Переместить» разбираются сами. Остальные остаются в очереди. Проверка выполняется каждые 15 секунд."; Layout.fillWidth: true }
-                                Small { text: "Перед переносом ждём минуту без изменений. Для загрузчиков, которые могут надолго приостанавливаться, выбирайте папку завершённых загрузок."; Layout.fillWidth: true }
-                                Check { text: "Запускать при входе в систему"; enabled: !busy && !appState.first_run; checked: !!config.autostart; onToggled: send({op: "set_autostart", enabled: checked}) }
-                                Small { text: window.trayAvailable ? "После закрытия окна приложение продолжит работу в трее." : "В этой среде трей недоступен: для фоновой работы оставьте окно открытым."; Layout.fillWidth: true }
+                                Small { text: tr("settings.mode_hint_1"); Layout.fillWidth: true }
+                                Small { text: tr("settings.mode_hint_2"); Layout.fillWidth: true }
+                                Check { text: tr("settings.autostart"); enabled: !busy && !appState.first_run; checked: !!config.autostart; onToggled: send({op: "set_autostart", enabled: checked}) }
+                                Small { text: window.trayAvailable ? tr("settings.tray_available") : tr("settings.tray_unavailable"); Layout.fillWidth: true }
                             }
                             Card {
                                 Layout.fillWidth: true
-                                Heading { text: "Источники загрузок" }
+                                Heading { text: tr("settings.origins_title") }
                                 Check {
-                                    text: "Связать расширение браузера с Dolphin"
+                                    text: tr("settings.origins_toggle")
                                     enabled: !busy
                                     checked: !!appState.download_origins
                                     onToggled: send({op: "set_download_origins", enabled: checked})
                                 }
-                                Small { text: "Расширение Firefox, Chrome или Chromium передаёт источники завершённых загрузок и позволяет искать уже скачанные с открытой страницы файлы. Ссылки хранятся локально."; Layout.fillWidth: true }
+                                Small { text: tr("settings.origins_hint"); Layout.fillWidth: true }
                                 ActionButton {
-                                    text: "Восстановить связь с браузером"
+                                    text: tr("settings.origins_repair")
                                     enabled: !busy && !!appState.download_origins
                                     onClicked: send({op: "set_download_origins", enabled: true})
                                 }
                                 ActionButton {
-                                    text: "Открыть папку расширений"
+                                    text: tr("settings.origins_folder")
                                     enabled: !!appState.download_origins && !!appState.browser_extensions
                                     onClicked: Qt.openUrlExternally(folderUrl(appState.browser_extensions))
                                 }
@@ -1129,24 +1153,33 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 18
-                                    ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: "Оформление" } Small { text: "Цвета обновляются сразу, без перезапуска."; Layout.fillWidth: true } }
-                                    Select { objectName: "themeSelect"; Layout.preferredWidth: 190; enabled: !busy; model: ["Системное", "Светлое", "Тёмное"]; currentIndex: ["system", "light", "dark"].indexOf(themeChoice); onActivated: setTheme(["system", "light", "dark"][currentIndex]) }
+                                    ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: tr("settings.appearance_title") } Small { text: tr("settings.appearance_hint"); Layout.fillWidth: true } }
+                                    Select { objectName: "themeSelect"; Layout.preferredWidth: 190; enabled: !busy; model: [tr("settings.theme_system"), tr("settings.theme_light"), tr("settings.theme_dark")]; currentIndex: ["system", "light", "dark"].indexOf(themeChoice); onActivated: setTheme(["system", "light", "dark"][currentIndex]) }
                                 }
                             }
                             Card {
                                 Layout.fillWidth: true
-                                RowLayout { Layout.fillWidth: true; ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: "Исключения" } Small { text: "Проверяются перед правилами. Совпавшие файлы остаются на месте."; Layout.fillWidth: true } } ActionButton { text: "+  Добавить"; enabled: !busy; onClicked: { exclusionExt.text = ""; exclusionPattern.text = ""; exclusionDialog.open() } } }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 18
+                                    ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: tr("settings.language_title") } Small { text: tr("settings.language_hint"); Layout.fillWidth: true } }
+                                    Select { objectName: "languageSelect"; Layout.preferredWidth: 190; enabled: !busy; model: [tr("settings.language_system"), "English", "Русский"]; currentIndex: ["system", "en", "ru"].indexOf(languageChoice); onActivated: setLanguage(["system", "en", "ru"][currentIndex]) }
+                                }
+                            }
+                            Card {
+                                Layout.fillWidth: true
+                                RowLayout { Layout.fillWidth: true; ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: tr("settings.exclusions_title") } Small { text: tr("settings.exclusions_hint"); Layout.fillWidth: true } } ActionButton { text: tr("settings.exclusions_add"); enabled: !busy; onClicked: { exclusionExt.text = ""; exclusionPattern.text = ""; exclusionDialog.open() } } }
                                 Repeater {
                                     model: config.exclusions
-                                    RowLayout { required property var modelData; required property int index; Layout.fillWidth: true; Small { text: (modelData.pattern || "Любое имя") + " · " + (modelData.extensions.join(", ") || "любые расширения"); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 } ActionButton { text: "Удалить"; destructive: true; enabled: !busy; onClicked: { let value = copy(config); value.exclusions.splice(index, 1); saveConfig(value) } } }
+                                    RowLayout { required property var modelData; required property int index; Layout.fillWidth: true; Small { text: (modelData.pattern || tr("rules.any_name")) + " · " + (modelData.extensions.join(", ") || tr("settings.exclusions_any_ext")); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 } ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy; onClicked: { let value = copy(config); value.exclusions.splice(index, 1); saveConfig(value) } } }
                                 }
-                                Small { text: config.exclusions.length === 0 ? "Дополнительных исключений пока нет." : "Временные файлы загрузок (.part, .crdownload и другие) пропускаются всегда."; Layout.fillWidth: true }
+                                Small { text: config.exclusions.length === 0 ? tr("settings.exclusions_empty") : tr("settings.exclusions_temp_hint"); Layout.fillWidth: true }
                             }
                             Card {
                                 Layout.fillWidth: true
-                                Heading { text: "Перенос настроек" }
-                                Small { text: "Сохраните категории и правила в JSON или загрузите готовые. Импорт не перемещает файлы и включает ручной режим."; Layout.fillWidth: true }
-                                RowLayout { Layout.fillWidth: true; spacing: 10; ActionButton { text: "Импортировать JSON…"; enabled: !busy; onClicked: importFile.open() } ActionButton { text: "Экспортировать JSON…"; enabled: !busy; onClicked: exportFile.open() } Item { Layout.fillWidth: true } }
+                                Heading { text: tr("settings.transfer_title") }
+                                Small { text: tr("settings.transfer_hint"); Layout.fillWidth: true }
+                                RowLayout { Layout.fillWidth: true; spacing: 10; ActionButton { text: tr("settings.import"); enabled: !busy; onClicked: importFile.open() } ActionButton { text: tr("settings.export"); enabled: !busy; onClicked: exportFile.open() } Item { Layout.fillWidth: true } }
                             }
                             Item { implicitHeight: 2; Layout.fillWidth: true }
                         }

@@ -4,6 +4,50 @@ const summary = document.getElementById("summary");
 const message = document.getElementById("message");
 const list = document.getElementById("files");
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
+const messages = {
+    en: {
+        title: "Downloads Triage",
+        checking: "Checking downloads…",
+        badReply: "The app returned an unexpected response.",
+        requestFailed: "The app could not complete the request.",
+        repairHint: "Click \"Repair browser connection\" in Downloads Triage settings.",
+        connectTitle: "Could not reach Downloads Triage",
+        browserPrefix: "Browser: ",
+        listTitle: "Could not load downloads",
+        unavailable: "File unavailable",
+        downloaded: "Already downloaded",
+        none: "No recorded downloads from this page yet",
+        showInDolphin: "Show in Dolphin",
+        showInDolphinLabel: "Show in Dolphin: ",
+        openWebPage: "Open a web page",
+    },
+    ru: {
+        title: "Загрузки на разбор",
+        checking: "Ищем загрузки…",
+        badReply: "Приложение вернуло непонятный ответ.",
+        requestFailed: "Приложение не смогло выполнить запрос.",
+        repairHint: "В настройках приложения нажмите «Восстановить связь с браузером».",
+        connectTitle: "Не удалось связаться с «Загрузками на разбор»",
+        browserPrefix: "Браузер: ",
+        listTitle: "Не удалось получить список загрузок",
+        unavailable: "Файл недоступен",
+        downloaded: "Уже скачано",
+        none: "С этой страницы загрузок пока нет",
+        showInDolphin: "Показать в Dolphin",
+        showInDolphinLabel: "Показать в Dolphin: ",
+        openWebPage: "Откройте веб-страницу",
+    },
+};
+
+function currentLanguage() {
+    const raw = (api.i18n?.getUILanguage?.() || globalThis.navigator?.language || "en").toLowerCase();
+    return raw.startsWith("ru") ? "ru" : "en";
+}
+
+function t(key) {
+    const lang = currentLanguage();
+    return messages[lang][key] ?? messages.en[key];
+}
 
 function isTrackingParam(name) {
     const lower = name.toLowerCase();
@@ -44,33 +88,33 @@ async function request(input) {
         throw new ConnectionError(error?.message || "");
     }
     if (!reply || typeof reply.ok !== "boolean") {
-        throw new ConnectionError("Приложение вернуло непонятный ответ.");
+        throw new ConnectionError(t("badReply"));
     }
-    if (!reply.ok) throw new Error(reply.message || "Приложение не смогло выполнить запрос.");
+    if (!reply.ok) throw new Error(reply.message || t("requestFailed"));
     return reply;
 }
 
 function describeError(error, title) {
     const detail = error?.message;
     if (error instanceof ConnectionError) {
-        const hint = "В настройках приложения нажмите «Восстановить связь с браузером».";
-        if (title) summary.textContent = "Не удалось связаться с «Загрузками на разбор»";
-        showMessage(detail ? hint + " Браузер: " + detail : hint);
+        const hint = t("repairHint");
+        if (title) summary.textContent = t("connectTitle");
+        showMessage(detail ? hint + " " + t("browserPrefix") + detail : hint);
     } else {
-        if (title) summary.textContent = "Не удалось получить список загрузок";
-        showMessage(detail || "Приложение не смогло выполнить запрос.");
+        if (title) summary.textContent = t("listTitle");
+        showMessage(detail || t("requestFailed"));
     }
 }
 
 function markUnavailable(button) {
     const label = document.createElement("span");
     label.className = "unavailable";
-    label.textContent = "Файл недоступен";
+    label.textContent = t("unavailable");
     button.replaceWith(label);
 }
 
 function render(page, files) {
-    summary.textContent = files.length ? "Уже скачано" : "С этой страницы загрузок пока нет";
+    summary.textContent = files.length ? t("downloaded") : t("none");
     list.hidden = !files.length;
     for (const file of files) {
         const row = document.createElement("li");
@@ -81,8 +125,8 @@ function render(page, files) {
 
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = "Показать в Dolphin";
-        button.setAttribute("aria-label", "Показать в Dolphin: " + file.name);
+        button.textContent = t("showInDolphin");
+        button.setAttribute("aria-label", t("showInDolphinLabel") + file.name);
         row.append(button);
         if (!file.available) {
             markUnavailable(button);
@@ -140,11 +184,14 @@ async function load(page) {
 }
 
 async function start() {
+    if (document.documentElement) document.documentElement.lang = currentLanguage();
+    if (typeof document.title === "string") document.title = t("title");
+    summary.textContent = t("checking");
     try {
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         const page = webAddress(tab?.url, true);
         if (!page) {
-            summary.textContent = "Откройте веб-страницу";
+            summary.textContent = t("openWebPage");
             return;
         }
         await load(page);

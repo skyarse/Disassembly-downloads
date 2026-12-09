@@ -160,6 +160,8 @@ pub struct Config {
     pub mode: String,
     #[serde(default = "system_theme")]
     pub theme: String,
+    #[serde(default = "system_language")]
+    pub language: String,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default = "legacy_setup_complete")]
@@ -174,15 +176,25 @@ fn default_root_automatic() -> bool {
 fn system_theme() -> String {
     "system".into()
 }
+fn system_language() -> String {
+    "system".into()
+}
 fn legacy_setup_complete() -> bool {
     true
 }
 impl Config {
     fn initial() -> Self {
+        Self::initial_for(crate::i18n::detect_system_language(), system_language())
+    }
+    fn initial_for(catalog_lang: &str, language: String) -> Self {
+        let pictures = crate::i18n::text(catalog_lang, "default.category.pictures");
+        let documents = crate::i18n::text(catalog_lang, "default.category.documents");
+        let music = crate::i18n::text(catalog_lang, "default.category.music");
         Self {
             version: 1,
             mode: manual_mode(),
             theme: system_theme(),
+            language,
             autostart: false,
             setup_complete: false,
             root_automatic: true,
@@ -193,22 +205,22 @@ impl Config {
             categories: vec![
                 Category {
                     id: "pictures".into(),
-                    name: "Картинки".into(),
-                    folder: "Картинки".into(),
+                    name: pictures.clone(),
+                    folder: pictures,
                     device: None,
                     volume: None,
                 },
                 Category {
                     id: "documents".into(),
-                    name: "Документы".into(),
-                    folder: "Документы".into(),
+                    name: documents.clone(),
+                    folder: documents,
                     device: None,
                     volume: None,
                 },
                 Category {
                     id: "music".into(),
-                    name: "Музыка".into(),
-                    folder: "Музыка".into(),
+                    name: music.clone(),
+                    folder: music,
                     device: None,
                     volume: None,
                 },
@@ -216,7 +228,7 @@ impl Config {
             rules: vec![
                 Rule {
                     id: "pictures".into(),
-                    name: "Изображения".into(),
+                    name: crate::i18n::text(catalog_lang, "default.rule.pictures"),
                     condition: Condition {
                         extensions: vec![
                             "png".into(),
@@ -236,7 +248,7 @@ impl Config {
                 },
                 Rule {
                     id: "documents".into(),
-                    name: "Документы".into(),
+                    name: crate::i18n::text(catalog_lang, "default.rule.documents"),
                     condition: Condition {
                         extensions: vec!["pdf".into(), "docx".into(), "odt".into(), "txt".into()],
                         pattern: String::new(),
@@ -250,7 +262,7 @@ impl Config {
                 },
                 Rule {
                     id: "music".into(),
-                    name: "Музыка".into(),
+                    name: crate::i18n::text(catalog_lang, "default.rule.music"),
                     condition: Condition {
                         extensions: vec!["flac".into(), "mp3".into(), "ogg".into(), "opus".into()],
                         pattern: String::new(),
@@ -271,14 +283,22 @@ impl Config {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.version == 1, "Неподдерживаемая версия настроек");
+        let lang = crate::i18n::resolve_language(&self.language);
+        ensure!(self.version == 1, "{}", crate::i18n::text(lang, "err.unsupported_version"));
         ensure!(
             ["manual", "automatic", "paused"].contains(&self.mode.as_str()),
-            "Неизвестный режим сортировки"
+            "{}",
+            crate::i18n::text(lang, "err.unknown_mode")
         );
         ensure!(
             ["system", "light", "dark"].contains(&self.theme.as_str()),
-            "Неизвестная тема оформления"
+            "{}",
+            crate::i18n::text(lang, "err.unknown_theme")
+        );
+        ensure!(
+            ["system", "en", "ru"].contains(&self.language.as_str()),
+            "{}",
+            crate::i18n::text(lang, "err.unknown_language")
         );
         ensure!(
             self.root.is_absolute() && self.sources.iter().all(|source| source.path.is_absolute()),
@@ -710,11 +730,16 @@ impl Engine {
             .join("downloads-triage");
         let mut engine = Self::open(&config, &state)?;
         let autostart_dir = engine.autostart_directory()?;
+        let lang = crate::i18n::resolve_language(&engine.config.language);
         engine.config.autostart = crate::autostart::enabled(&autostart_dir);
         if engine.config.autostart {
             if let Ok(executable) = crate::browser_bridge::executable() {
                 if let Err(error) = crate::autostart::set(&autostart_dir, &executable, true) {
-                    let warning = format!("Не удалось обновить автозапуск: {error:#}");
+                    let warning = crate::i18n::format(
+                        lang,
+                        "err.startup_autostart",
+                        &[("error", format!("{error:#}"))],
+                    );
                     eprintln!("{warning}");
                     engine.startup_warning = Some(warning);
                 }
@@ -722,7 +747,11 @@ impl Engine {
         }
         if download_origin::enabled() {
             if let Err(error) = download_origin::set_enabled(true) {
-                let warning = format!("Не удалось обновить связь с браузером: {error:#}");
+                let warning = crate::i18n::format(
+                    lang,
+                    "err.startup_browser",
+                    &[("error", format!("{error:#}"))],
+                );
                 eprintln!("{warning}");
                 engine.startup_warning = Some(warning);
             }
@@ -1109,6 +1138,7 @@ impl Engine {
         now: Instant,
         seen: &mut HashSet<PathBuf>,
     ) -> Result<()> {
+        let lang = crate::i18n::resolve_language(&self.config.language);
         let paths = self.source_entries(&source.path)?;
         self.prune_missing_entries(&source.path, &paths)?;
         let source_volume = volume_id(&source.path)?;
@@ -1205,8 +1235,10 @@ impl Engine {
             let mut season_missing = false;
             if decision.is_some_and(|(rule, _)| rule.seasons) && media::video(&path) {
                 if let Some(season) = media::season(&path) {
+                    let folder_name =
+                        crate::i18n::format(lang, "season.folder", &[("season", season.into())]);
                     destination = Path::new(&destination)
-                        .join(format!("Сезон {season}"))
+                        .join(folder_name)
                         .to_string_lossy()
                         .into_owned();
                 } else {
@@ -1215,28 +1247,25 @@ impl Engine {
                 }
             }
             let mut reason = if existing {
-                "Файл был в папке до включения режима «Только новые»".into()
+                crate::i18n::text(lang, "reason.existing")
             } else if restored {
-                "Требуется ручное решение после отмены или ошибки".into()
+                crate::i18n::text(lang, "reason.restored")
             } else if let Some((rule, _)) = decision {
-                format!(
-                    "{} · {}",
-                    rule.name,
-                    if rule.action == "suggest" {
-                        "Предложить"
-                    } else {
-                        "Переместить"
-                    }
-                )
+                let key = if rule.action == "suggest" {
+                    "reason.rule_suggest"
+                } else {
+                    "reason.rule_move"
+                };
+                crate::i18n::format(lang, key, &[("name", rule.name.clone())])
             } else {
-                "Нет подходящего правила".into()
+                crate::i18n::text(lang, "reason.no_rule")
             };
             if directory {
-                reason = "Папка комплекта · требуется подтверждение".into();
+                reason = crate::i18n::text(lang, "reason.bundle_dir");
                 action = "suggest".into();
             }
             if season_missing {
-                reason = "Сезон не найден в имени · требуется подтверждение".into();
+                reason = crate::i18n::text(lang, "reason.season_missing");
             }
             let snapshot = if stable {
                 match self.snapshot(&path, &Stamp::of(&meta)) {
@@ -1248,7 +1277,11 @@ impl Engine {
                 }
             } else {
                 if !existing {
-                    reason = format!("Ожидание готовности: осталось ~{wait_seconds} сек");
+                    reason = crate::i18n::format(
+                        lang,
+                        "reason.waiting",
+                        &[("seconds", wait_seconds.to_string())],
+                    );
                 }
                 None
             };
@@ -1292,6 +1325,7 @@ impl Engine {
         media::subtitles(&candidates)
     }
     fn attach_subtitles(&mut self, start: usize, groups: media::Subtitles) {
+        let lang = crate::i18n::resolve_language(&self.config.language);
         let indices: HashMap<PathBuf, usize> = self.queue[start..]
             .iter()
             .enumerate()
@@ -1304,7 +1338,7 @@ impl Engine {
             if let Some(&index) = indices.get(path) {
                 self.queue[index]["manual_only"] = json!(true);
                 self.queue[index]["reason"] =
-                    json!("Несколько одноимённых видео · проверьте субтитры вручную");
+                    json!(crate::i18n::text(lang, "reason.ambiguous_subtitles"));
             }
         }
         let mut combined = HashSet::new();
@@ -1335,19 +1369,22 @@ impl Engine {
                 } else {
                     manual = true;
                     self.queue[index]["reason"] =
-                        json!("Связанные субтитры отложены · требуется решение");
+                        json!(crate::i18n::text(lang, "reason.deferred_subtitles"));
                 }
             }
             let row = &mut self.queue[index];
             if waiting_for_temp || !companions.is_empty() {
                 let description = if ready {
-                    format!(
-                        "{} · субтитров: {}",
-                        row["reason"].as_str().unwrap_or_default(),
-                        companions.len()
+                    crate::i18n::format(
+                        lang,
+                        "reason.with_subtitles",
+                        &[
+                            ("reason", row["reason"].as_str().unwrap_or_default().into()),
+                            ("count", companions.len().to_string()),
+                        ],
                     )
                 } else {
-                    "Ожидание готовности видео и субтитров".into()
+                    crate::i18n::text(lang, "reason.waiting_subtitles")
                 };
                 row["reason"] = json!(description);
                 row["ready"] = json!(ready);
@@ -1456,7 +1493,9 @@ impl Engine {
             self.scan_at(now)?;
         }
         if moved > 0 {
-            self.message = format!("Автоматически перемещено: {moved}");
+            let lang = crate::i18n::resolve_language(&self.config.language);
+            self.message =
+                crate::i18n::format(lang, "notice.auto_moved", &[("count", moved.to_string())]);
         }
         Ok(())
     }
@@ -1662,28 +1701,42 @@ impl Engine {
         })?.collect::<rusqlite::Result<Vec<_>>>()?)
     }
     fn execute(&mut self, request: Value) -> Result<()> {
+        let lang = crate::i18n::resolve_language(&self.config.language);
         self.rule_test.clear();
         match request["op"].as_str().unwrap_or("") {
             "init" | "scan" | "tick" | "tray_tick" => self.tick_at(Instant::now())?,
             "set_theme" => {
-                let theme = request["theme"].as_str().context("Не указана тема")?;
+                let theme = request["theme"].as_str().context("Missing theme")?;
                 ensure!(
                     ["system", "light", "dark"].contains(&theme),
-                    "Неизвестная тема оформления"
+                    "{}",
+                    crate::i18n::text(lang, "err.unknown_theme")
                 );
                 let mut config = self.config.clone();
                 config.theme = theme.into();
                 self.write_settings(&config)?;
                 self.config = config;
             }
+            "set_language" => {
+                let language = request["language"].as_str().context("Missing language")?;
+                ensure!(
+                    ["system", "en", "ru"].contains(&language),
+                    "{}",
+                    crate::i18n::text(lang, "err.unknown_language")
+                );
+                let mut config = self.config.clone();
+                config.language = language.into();
+                self.write_settings(&config)?;
+                self.config = config;
+                if !self.first_run {
+                    self.scan_at(Instant::now())?;
+                }
+            }
             "set_mode" => {
                 let result = (|| -> Result<()> {
-                    ensure!(
-                        !self.first_run,
-                        "Сначала выберите папку и просмотрите файлы"
-                    );
+                    ensure!(!self.first_run, "{}", crate::i18n::text(lang, "err.setup_first"));
                     let mut config = self.config.clone();
-                    config.mode = request["mode"].as_str().context("Не указан режим")?.into();
+                    config.mode = request["mode"].as_str().context("Missing mode")?.into();
                     self.persist(config)?;
                     Ok(())
                 })();
@@ -1695,17 +1748,17 @@ impl Engine {
             "set_download_origins" => {
                 let enabled = request["enabled"]
                     .as_bool()
-                    .context("Не указан режим записи источников")?;
+                    .context("Missing download origins flag")?;
                 download_origin::set_enabled(enabled)?;
                 if enabled {
-                    self.message = "Связь с браузером настроена".into();
+                    self.message = crate::i18n::text(lang, "notice.browser_configured");
                 }
             }
             "set_autostart" => {
-                ensure!(!self.first_run, "Сначала сохраните папку загрузок");
+                ensure!(!self.first_run, "{}", crate::i18n::text(lang, "err.save_folder_first"));
                 let enabled = request["enabled"]
                     .as_bool()
-                    .context("Не указан режим автозапуска")?;
+                    .context("Missing autostart flag")?;
                 let executable = crate::browser_bridge::executable()?;
                 let directory = self.autostart_directory()?;
                 let previous = self.config.autostart;
@@ -1718,19 +1771,22 @@ impl Engine {
                     ))?;
                     return Err(error);
                 }
-                self.message = if enabled {
-                    "Приложение будет запускаться при входе в систему"
-                } else {
-                    "Автозапуск отключён"
-                }
-                .into();
+                self.message = crate::i18n::text(
+                    lang,
+                    if enabled {
+                        "notice.autostart_enabled"
+                    } else {
+                        "notice.autostart_disabled"
+                    },
+                );
             }
             "save" => {
                 let mut config: Config = serde_json::from_value(request["config"].clone())?;
                 config.autostart = self.config.autostart;
                 self.persist(config)?;
                 self.scan_at(Instant::now())?;
-                self.message = "Настройки сохранены".into();
+                let updated_lang = crate::i18n::resolve_language(&self.config.language);
+                self.message = crate::i18n::text(updated_lang, "notice.settings_saved");
             }
             "test" => {
                 let condition: Condition = serde_json::from_value(request["condition"].clone())?;
@@ -1779,7 +1835,11 @@ impl Engine {
                     "Предпросмотр недоступен для папок: {}",
                     unavailable.join(", ")
                 );
-                self.message = format!("Условию соответствуют файлов: {}. Исключения и правила выше могут иметь приоритет.", self.rule_test.len());
+                self.message = crate::i18n::format(
+                    lang,
+                    "notice.rule_matches",
+                    &[("count", self.rule_test.len().to_string())],
+                );
             }
             "plan_move" => {
                 let items = request["items"].as_array().context("Не выбраны файлы")?;
@@ -1883,7 +1943,11 @@ impl Engine {
                 if !failures.is_empty() {
                     bail!("Перемещено: {moved}. {}", failures.join("; "));
                 }
-                self.message = format!("Перемещено: {moved}");
+                self.message = crate::i18n::format(
+                    lang,
+                    "notice.moved",
+                    &[("count", moved.to_string())],
+                );
             }
             "undo" | "undo_batch" => {
                 let id = request["id"].as_i64().context("Нет операции")?;
@@ -1893,7 +1957,11 @@ impl Engine {
                 if !errors.is_empty() {
                     bail!("Восстановлено: {restored}. {}", errors.join("; "));
                 }
-                self.message = format!("Восстановлено: {restored}. Файлы ждут ручного решения");
+                self.message = crate::i18n::format(
+                    lang,
+                    "notice.restored",
+                    &[("count", restored.to_string())],
+                );
             }
             "add_directory" => {
                 let path = PathBuf::from(request["path"].as_str().context("Нет папки комплекта")?);
@@ -1918,7 +1986,7 @@ impl Engine {
                 );
                 self.directories.insert(path);
                 self.scan_at(Instant::now())?;
-                self.message = "Папка комплекта добавлена в очередь".into();
+                self.message = crate::i18n::text(lang, "notice.bundle_added");
             }
             "find_duplicates" => {
                 self.duplicates.clear();
@@ -1927,8 +1995,11 @@ impl Engine {
                 let (duplicates, skipped) = self.find_duplicates(token, root)?;
                 self.duplicates = duplicates;
                 if skipped > 0 {
-                    self.message =
-                        format!("Поиск завершён; пропущено недоступных папок: {skipped}");
+                    self.message = crate::i18n::format(
+                        lang,
+                        "notice.duplicates_skipped",
+                        &[("count", skipped.to_string())],
+                    );
                 }
             }
             "defer" => {
@@ -1961,7 +2032,8 @@ impl Engine {
                 config.autostart = self.config.autostart;
                 self.persist(config)?;
                 self.scan_at(Instant::now())?;
-                self.message = "Настройки импортированы; файлы не перемещались".into();
+                let updated_lang = crate::i18n::resolve_language(&self.config.language);
+                self.message = crate::i18n::text(updated_lang, "notice.settings_imported");
             }
             "export" => {
                 let path = Path::new(request["path"].as_str().context("Нет файла")?);
@@ -1973,9 +2045,9 @@ impl Engine {
                     .context("Экспорт требует нового имени файла")?;
                 file.write_all(&serde_json::to_vec_pretty(&self.config)?)?;
                 file.sync_all()?;
-                self.message = "Настройки экспортированы".into();
+                self.message = crate::i18n::text(lang, "notice.settings_exported");
             }
-            _ => bail!("Неизвестная команда"),
+            _ => bail!("{}", crate::i18n::text(lang, "err.unknown_command")),
         }
         Ok(())
     }
@@ -2002,14 +2074,18 @@ impl Engine {
                 self.source_errors.push(warning);
             }
         }
+        let resolved_lang = crate::i18n::resolve_language(&self.config.language);
+        let strings = crate::i18n::catalog(resolved_lang);
         if operation == "tray_tick" {
             return json!({
-                "config": {"mode": self.config.mode, "root": self.config.root},
+                "config": {"mode": self.config.mode, "root": self.config.root, "language": self.config.language},
+                "language": resolved_lang,
+                "strings": strings,
                 "first_run": self.first_run, "operation": operation, "error": error
             })
             .to_string();
         }
-        json!({"config":self.config,"download_origins":download_origin::enabled(),"browser_extensions":crate::browser_bridge::extension_directory().ok(),"first_run":self.first_run,"queue":self.queue,"history":self.history().unwrap_or_default(),"source_errors": self.source_errors,"plan":self.plan_view(),"duplicates":self.duplicates,"message":self.message,"error":error,"matches":self.rule_test,"request_id":request_id,"operation":operation}).to_string()
+        json!({"config":self.config,"language":resolved_lang,"strings":strings,"download_origins":download_origin::enabled(),"browser_extensions":crate::browser_bridge::extension_directory().ok(),"first_run":self.first_run,"queue":self.queue,"history":self.history().unwrap_or_default(),"source_errors": self.source_errors,"plan":self.plan_view(),"duplicates":self.duplicates,"message":self.message,"error":error,"matches":self.rule_test,"request_id":request_id,"operation":operation}).to_string()
     }
 }
 
@@ -2395,6 +2471,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let mut engine =
             Engine::open(&temp.path().join("config"), &temp.path().join("state")).unwrap();
+        engine.config = Config::initial_for("ru", "ru".into());
         engine.config.root = root;
         engine.persist(engine.config.clone()).unwrap();
         (temp, engine)
@@ -2970,5 +3047,24 @@ mod tests {
             domain: "https://nexusmods.com".into(),
         };
         assert!(bad.validate().is_err());
+    }
+    #[test]
+    fn language_switch_updates_catalog_and_persists_before_setup() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config");
+        let state = temp.path().join("state");
+        let mut engine = Engine::open(&config, &state).unwrap();
+        let en = command(&mut engine, json!({"op": "set_language", "language": "en"}));
+        assert_eq!(en["error"], "");
+        assert_eq!(en["language"], "en");
+        assert_eq!(en["strings"]["nav.queue"], "Queue");
+        let ru = command(&mut engine, json!({"op": "set_language", "language": "ru"}));
+        assert_eq!(ru["error"], "");
+        assert_eq!(ru["language"], "ru");
+        assert_eq!(ru["strings"]["nav.queue"], "Очередь");
+        drop(engine);
+        let restarted = Engine::open(&config, &state).unwrap();
+        assert_eq!(restarted.config.language, "ru");
+        assert!(restarted.first_run);
     }
 }

@@ -221,6 +221,14 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
                 "popup.css",
                 include_bytes!("../browser-extension/popup.css").as_slice(),
             ),
+            (
+                "_locales/en/messages.json",
+                include_bytes!("../browser-extension/_locales/en/messages.json").as_slice(),
+            ),
+            (
+                "_locales/ru/messages.json",
+                include_bytes!("../browser-extension/_locales/ru/messages.json").as_slice(),
+            ),
         ] {
             refresh_file(&directory.join(name), content, 0o600)?;
         }
@@ -395,6 +403,12 @@ mod tests {
             .is_file());
         assert!(data
             .join("browser-extensions/chromium/popup.html")
+            .is_file());
+        assert!(data
+            .join("browser-extensions/firefox/_locales/en/messages.json")
+            .is_file());
+        assert!(data
+            .join("browser-extensions/chromium/_locales/ru/messages.json")
             .is_file());
         fs::write(&firefox, "{}").unwrap();
         assert!(install_in(&home, &config, &data, &app).is_err());

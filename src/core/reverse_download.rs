@@ -252,12 +252,10 @@ fn unique_entries(mut located: Vec<Located>) -> Vec<Located> {
 }
 
 fn validated(page: &str) -> Result<String> {
-    ensure!(
-        download_origin::enabled(),
-        "Включите связь с браузером в настройках «Загрузок на разбор»."
-    );
+    let lang = crate::i18n::configured_language();
+    ensure!(download_origin::enabled(), "{}", crate::i18n::text(lang, "err.origins_disabled"));
     let page = download_origin::web_url(page);
-    ensure!(!page.is_empty(), "Страница недоступна для поиска");
+    ensure!(!page.is_empty(), "{}", crate::i18n::text(lang, "err.page_unavailable"));
     Ok(page)
 }
 
@@ -294,7 +292,9 @@ pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads
                         .filter(|name| !name.is_empty())
                         .map(str::to_owned)
                 })
-                .unwrap_or_else(|| "Загрузка".into());
+                .unwrap_or_else(|| {
+                    crate::i18n::text(crate::i18n::configured_language(), "origin.fallback_name")
+                });
             Entry {
                 id: file.id,
                 name,
@@ -327,14 +327,17 @@ pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
     {
         return Ok(true);
     }
-    let folder = path.parent().context("Папка файла недоступна")?;
+    let lang = crate::i18n::configured_language();
+    let folder = path
+        .parent()
+        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
     host_command("xdg-open")
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("Не удалось открыть папку файла")?;
+        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
     Ok(true)
 }
 

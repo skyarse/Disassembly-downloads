@@ -21,7 +21,11 @@ pub mod ffi {
         fn next_window_command() -> QString;
         fn send_window_message(message: &QString);
         type QGuiApplication = cxx_qt_lib::QGuiApplication;
-        fn create_application(arguments: Vec<String>, version: &str) -> UniquePtr<QGuiApplication>;
+        fn create_application(
+            arguments: Vec<String>,
+            version: &str,
+            display_name: &str,
+        ) -> UniquePtr<QGuiApplication>;
     }
     extern "RustQt" {
         #[qobject]
@@ -170,7 +174,8 @@ impl ffi::Backend {
             if let Some(previous) = previous_guard {
                 self.rust().pause_guard.store(previous, Ordering::Release);
             }
-            let reply = serde_json::json!({"error":"Очередь операций занята. Повторите действие.", "request_id":request["request_id"], "operation":request["op"]}).to_string();
+            let busy = crate::i18n::text(crate::i18n::configured_language(), "err.busy");
+            let reply = serde_json::json!({"error": busy, "request_id":request["request_id"], "operation":request["op"]}).to_string();
             self.as_mut().set_response(QString::from(reply.as_str()));
             self.as_mut().finished();
         }
