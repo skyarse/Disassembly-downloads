@@ -461,7 +461,11 @@ mod tests {
         let app = temp.path().join("Mock.AppImage");
         let wrapper = data.join("browser-bridge");
 
-        fs::write(&app, b"#!/bin/sh\nprintf '%s' \"$APPIMAGE_EXTRACT_AND_RUN\"").unwrap();
+        fs::write(
+            &app,
+            b"#!/bin/sh\nprintf '%s' \"$APPIMAGE_EXTRACT_AND_RUN\"",
+        )
+        .unwrap();
         fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
         install_in(&home, &config, &data, &app).unwrap();
 
