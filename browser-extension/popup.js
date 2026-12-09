@@ -28,6 +28,7 @@ const messages = {
         showInDolphin: "In Dolphin",
         showInDolphinLabel: "Show in Dolphin: ",
         openSource: "Open source page",
+        hideFromList: "Hide from list",
     },
     ru: {
         title: "Загрузки на разбор",
@@ -46,6 +47,7 @@ const messages = {
         showInDolphin: "В Dolphin",
         showInDolphinLabel: "Показать в Dolphin: ",
         openSource: "Открыть страницу загрузки",
+        hideFromList: "Скрыть из списка",
     },
 };
 
@@ -203,6 +205,25 @@ function createRow(file, showSourceButton) {
         });
         actions.append(sourceBtn);
     }
+
+    const forgetBtn = document.createElement("button");
+    forgetBtn.type = "button";
+    forgetBtn.className = "forget-btn";
+    forgetBtn.textContent = "×";
+    forgetBtn.title = t("hideFromList");
+    forgetBtn.setAttribute("aria-label", t("hideFromList") + ": " + file.name);
+    forgetBtn.addEventListener("click", async () => {
+        forgetBtn.disabled = true;
+        showMessage();
+        try {
+            await request({ action: "forget_download", id: file.id });
+            removeFileById(file.id);
+        } catch (error) {
+            describeError(error, false);
+            forgetBtn.disabled = false;
+        }
+    });
+    actions.append(forgetBtn);
 
     row.append(actions);
     return row;

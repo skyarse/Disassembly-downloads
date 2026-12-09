@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cxx_qt_lib::QUrl;
 use rusqlite::{params, Connection, OpenFlags};
 use std::{
+    ffi::OsString,
     fs::{self, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -137,6 +138,172 @@ pub(super) fn database() -> Result<Connection> {
     database_in(&directory)
 }
 
+pub(super) fn title_for_file(db: &Connection, path: &Path, stamp: &Stamp) -> Option<String> {
+    if let Ok(title) = db.query_row(
+        "SELECT t.title FROM download_origins o
+         JOIN download_titles t ON t.origin=o.rowid
+         WHERE o.device=?1 AND o.inode=?2 AND o.size=?3
+           AND o.mtime=?4 AND o.ns=?5 AND o.ctime=?6 AND o.cns=?7
+         ORDER BY o.rowid DESC LIMIT 1",
+        params![
+            stamp.dev.to_string(),
+            stamp.ino.to_string(),
+            stamp.size,
+            stamp.mtime,
+            stamp.mtime_ns,
+            stamp.ctime,
+            stamp.ctime_ns
+        ],
+        |row| row.get::<_, String>(0),
+    ) {
+        if !title.trim().is_empty() {
+            return Some(title);
+        }
+    }
+    db.query_row(
+        "SELECT t.title FROM download_locations l
+         JOIN download_origins o ON o.rowid=l.origin
+         JOIN download_titles t ON t.origin=o.rowid
+         WHERE l.path=?1 AND o.size=?2 AND o.mtime=?3 AND o.ns=?4
+         ORDER BY o.rowid DESC LIMIT 1",
+        params![bytes(path), stamp.size, stamp.mtime, stamp.mtime_ns],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .filter(|title| !title.trim().is_empty())
+}
+
+fn clean_stored_title(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(256)
+        .collect()
+}
+
+fn extract_numeric_id(stem: &str) -> Option<String> {
+    let trimmed = stem.trim();
+    let without_copy = if let Some(prefix) = trimmed.strip_suffix(')') {
+        if let Some((base, num)) = prefix.rsplit_once(" (") {
+            if !num.is_empty() && num.chars().all(|ch| ch.is_ascii_digit()) {
+                base.trim()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let digits = without_copy.trim_start_matches(['_', '-']);
+    (digits.len() >= 5 && digits.chars().all(|ch| ch.is_ascii_digit())).then(|| digits.to_owned())
+}
+
+fn sanitize_filename_title(raw: &str) -> String {
+    let mut text = clean_stored_title(raw);
+    for marker in [
+        " | AnimeVost",
+        " - AnimeVost",
+        " — AnimeVost",
+        " - смотреть онлайн",
+        " смотреть онлайн",
+    ] {
+        let lower = text.to_lowercase();
+        let needle = marker.to_lowercase();
+        if let Some(pos) = lower.find(&needle) {
+            let prefix_chars = lower[..pos].chars().count();
+            text = text.chars().take(prefix_chars).collect();
+        }
+    }
+    if let Some(start) = text.find('[') {
+        if let Some(end_rel) = text[start..].find(']') {
+            let inside = text[start + 1..start + end_rel].to_lowercase();
+            if inside.contains(" из ") {
+                let mut combined = String::new();
+                combined.push_str(text[..start].trim_end());
+                let tail = text[start + end_rel + 1..].trim_start();
+                if !tail.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push(' ');
+                    }
+                    combined.push_str(tail);
+                }
+                text = combined;
+            }
+        }
+    }
+    let replaced = text
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            other if other.is_control() => ' ',
+            other => other,
+        })
+        .collect::<String>();
+    let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    trimmed.chars().take(120).collect::<String>().trim_end().to_owned()
+}
+
+fn has_episode_marker(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    for word in [
+        "серия",
+        "серии",
+        "эпизод",
+        "episode",
+        "спешл",
+        "special",
+        "ova",
+        "ова",
+    ] {
+        if lower.contains(word) {
+            return true;
+        }
+    }
+    let bytes = lower.as_bytes();
+    bytes.windows(4).any(|w| {
+        w[0] == b's'
+            && w[1].is_ascii_digit()
+            && (w[2] == b'e' || (w[2].is_ascii_digit() && w[3] == b'e'))
+    })
+}
+
+pub(super) fn numeric_renamed_filename(
+    path: &Path,
+    title: &str,
+    extra_extensions: &[&str],
+) -> Option<OsString> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, ext) =
+        if let Some((s, e)) = super::moves::split_compound_extension(name, extra_extensions) {
+        (s, Some(e))
+    } else {
+        let ext = path.extension().and_then(|e| e.to_str());
+        let stem = path.file_stem().and_then(|s| s.to_str())?;
+        (stem, ext)
+    };
+    let digits = extract_numeric_id(stem)?;
+    let clean = sanitize_filename_title(title);
+    if clean.is_empty() {
+        return None;
+    }
+    let new_stem = if has_episode_marker(&clean) {
+        clean
+    } else {
+        format!("{clean} [{digits}]")
+    };
+    Some(match ext {
+        Some(ext) if !ext.is_empty() => format!("{new_stem}.{ext}").into(),
+        _ => new_stem.into(),
+    })
+}
+
 pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS download_origins (
@@ -147,7 +314,11 @@ pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS download_origin_size_hash ON download_origins(size,hash);
         CREATE INDEX IF NOT EXISTS download_origin_page ON download_origins(page);
         CREATE TABLE IF NOT EXISTS download_locations (
-            origin INTEGER PRIMARY KEY, path BLOB NOT NULL);",
+            origin INTEGER PRIMARY KEY, path BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS download_titles (
+            origin INTEGER PRIMARY KEY, title TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS download_hidden (
+            origin INTEGER PRIMARY KEY);",
     )
 }
 
@@ -223,7 +394,13 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> Result<()> {
+pub(crate) fn record(
+    path: &Path,
+    page: &str,
+    file: &str,
+    size: Option<u64>,
+    title: &str,
+) -> Result<()> {
     let lang = crate::i18n::configured_language();
     ensure!(
         enabled(),
@@ -268,6 +445,13 @@ pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> 
         "INSERT OR IGNORE INTO download_locations(origin,path) VALUES(?1,?2)",
         params![origin, bytes(&path)],
     )?;
+    let clean_title = clean_stored_title(title);
+    if !clean_title.is_empty() {
+        transaction.execute(
+            "INSERT OR REPLACE INTO download_titles(origin,title) VALUES(?1,?2)",
+            params![origin, clean_title],
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -475,5 +659,35 @@ mod tests {
         assert!(!desktop.exists());
         fs::write(&desktop, "user data").unwrap();
         assert!(write_menu(&desktop, &application).is_err());
+    }
+
+    #[test]
+    fn numeric_filenames_rename_cleanly_from_page_and_episode_titles() {
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_133337474.mp4"),
+                "О моём перерождении в меч (второй сезон) — 6 серия",
+                &[],
+            )
+            .unwrap(),
+            "О моём перерождении в меч (второй сезон) — 6 серия.mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/133337474 (2).mp4"),
+                "О моём перерождении в меч [1-11 из 12] | AnimeVost",
+                &[],
+            )
+            .unwrap(),
+            "О моём перерождении в меч [133337474].mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(Path::new("/tmp/report_2026.pdf"), "Annual Report", &[]),
+            None
+        );
+        assert_eq!(
+            numeric_renamed_filename(Path::new("/tmp/1080.mp4"), "Short Number", &[]),
+            None
+        );
     }
 }

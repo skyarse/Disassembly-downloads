@@ -41,7 +41,7 @@ ApplicationWindow {
     font.pixelSize: 14
     property var strings: ({})
     property var appState: ({queue: [], history: [], matches: [], first_run: true})
-    property var config: ({root: "", root_automatic: true, sources: [], only_new: false, categories: [], rules: [], exclusions: [], mode: "manual", theme: "system", language: "system", autostart: false})
+    property var config: ({root: "", root_automatic: true, sources: [], only_new: false, categories: [], rules: [], exclusions: [], mode: "manual", theme: "system", language: "system", autostart: false, rename_numeric_from_page: true})
     property var queueData: []
     property var historyData: []
     property string lastConfigJson: ""
@@ -833,6 +833,7 @@ ApplicationWindow {
                             ActionButton { text: tr("queue.refresh"); enabled: !busy; onClicked: send({op: "scan"}) }
                             ActionButton { text: tr("queue.show_deferred"); enabled: !busy; onClicked: send({op: "show_deferred"}) }
                             Item { Layout.fillWidth: true }
+                            ActionButton { text: tr("queue.trash_selected", {count: Object.keys(selected).length}); destructive: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: send({op: "trash", ids: queueRows.filter(row => selected[row.id]).map(row => row.id)}) }
                             ActionButton { text: tr("queue.move_selected", {count: Object.keys(selected).length}); primary: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: confirmMove(queueRows.filter(row => selected[row.id])) }
                         }
                         RowLayout {
@@ -905,6 +906,7 @@ ApplicationWindow {
                                     ActionButton { text: tr("queue.open_origin"); visible: !!(modelData.origin_page || modelData.origin_file); onClicked: Qt.openUrlExternally(modelData.origin_page || modelData.origin_file) }
                                     ActionButton { text: tr("queue.duplicates"); enabled: !busy && modelData.ready && !modelData.directory; onClicked: chooseFolder("duplicates", modelData.id, modelData.source) }
                                     Item { Layout.fillWidth: true }
+                                    ActionButton { text: tr("queue.trash"); destructive: true; enabled: !busy; onClicked: send({op: "trash", id: modelData.id}) }
                                     ActionButton { text: tr("queue.defer"); enabled: !busy; onClicked: send({op: "defer", id: modelData.id}) }
                                     ActionButton { text: tr("queue.move"); primary: true; enabled: !busy && modelData.ready && !!target(modelData); onClicked: confirmMove([modelData]) }
                                 }
@@ -1137,6 +1139,17 @@ ApplicationWindow {
                                     onToggled: send({op: "set_download_origins", enabled: checked})
                                 }
                                 Small { text: tr("settings.origins_hint"); Layout.fillWidth: true }
+                                Check {
+                                    text: tr("settings.origins_rename_numeric")
+                                    enabled: !busy && !appState.first_run
+                                    checked: config.rename_numeric_from_page !== false
+                                    onToggled: {
+                                        let value = copy(config)
+                                        value.rename_numeric_from_page = checked
+                                        saveConfig(value)
+                                    }
+                                }
+                                Small { text: tr("settings.origins_rename_hint"); Layout.fillWidth: true }
                                 ActionButton {
                                     text: tr("settings.origins_repair")
                                     enabled: !busy && !!appState.download_origins

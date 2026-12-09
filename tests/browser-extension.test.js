@@ -9,6 +9,7 @@ const background = readFileSync("browser-extension/background.js", "utf8");
 function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US", sessionStore = null) {
     let onChanged;
     let onCreated;
+    let onMessage;
     const badges = [];
     const getTabs = typeof tabsInput === "function"
         ? tabsInput
@@ -23,7 +24,10 @@ function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US
         tabs: {
             query: async () => getTabs(),
         },
-        runtime: { sendNativeMessage },
+        runtime: {
+            sendNativeMessage,
+            onMessage: { addListener: callback => { onMessage = callback; } },
+        },
         action: {
             setBadgeText: async ({ text }) => { badges.push(text); },
             setTitle: async () => {},
@@ -39,7 +43,7 @@ function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US
         };
     }
     runInNewContext(background, { [browser]: api, URL });
-    return { handler: onChanged, onCreated, badges };
+    return { handler: onChanged, onCreated, onMessage, badges };
 }
 
 test("sends the original page, download URL and destination only after completion", async () => {
@@ -155,16 +159,17 @@ test("resolves blob and same-site downloads without attaching unrelated active t
     assert.equal(sent[2].file, "https://unrelated-cdn.example/random.bin");
 
     const iframeTabs = [
-        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 600 },
+        { url: "http://192.168.1.113:7681/", title: "Utaru", active: true, lastAccessed: 600 },
         {
             url: "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html",
+            title: "О моём перерождении в меч (второй сезон) [1-11 из 12]",
             active: false,
             lastAccessed: 500,
         },
     ];
     const iframeRun = start("browser", {
         id: 7,
-        filename: "/home/user/Downloads/133337474.mp4",
+        filename: "/home/user/Downloads/_133337474.mp4",
         url: "https://d2.vost.pw/133337474.mp4",
         referrer: "https://v14.vost.pw/frame5.php?play=133337474",
         fileSize: 149000000,
@@ -172,11 +177,21 @@ test("resolves blob and same-site downloads without attaching unrelated active t
         sent.push(JSON.parse(JSON.stringify(payload)));
         return { ok: true };
     }, iframeTabs);
+    iframeRun.onMessage({
+        type: "page_meta",
+        url: "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html",
+        title: "О моём перерождении в меч (второй сезон)",
+        episode: "6 серия",
+    }, { tab: { incognito: false } });
     await iframeRun.onCreated({ id: 7, incognito: false });
     await iframeRun.handler({ id: 7, state: { current: "complete" } });
     assert.equal(
         sent[3].page,
         "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html"
+    );
+    assert.equal(
+        sent[3].title,
+        "О моём перерождении в меч (второй сезон) — 6 серия"
     );
 });
 
@@ -214,6 +229,13 @@ test("browser manifests agree with the native messaging allowlist and locale cat
     assert.ok(bridge.includes('"' + firefox.browser_specific_settings.gecko.id + '"'));
     assert.deepEqual(firefox.permissions, ["downloads", "nativeMessaging", "storage", "tabs"]);
     assert.deepEqual(chromium.permissions, ["downloads", "nativeMessaging", "storage", "tabs"]);
+    assert.deepEqual(firefox.host_permissions, ["https://*.animevost.org/*", "https://*.vost.pw/*"]);
+    assert.deepEqual(chromium.host_permissions, ["https://*.animevost.org/*", "https://*.vost.pw/*"]);
+    assert.equal(firefox.icons["128"], "icons/icon.svg");
+    assert.equal(chromium.icons["128"], "icons/icon-128.png");
+    assert.ok(bridge.includes("animevost.js"));
+    assert.ok(bridge.includes("icons/icon.svg"));
+    assert.ok(bridge.includes("icons/icon-128.png"));
     assert.equal(chromium.action.default_popup, "popup.html");
     assert.equal(firefox.default_locale, "en");
     assert.equal(chromium.default_locale, "en");
@@ -339,14 +361,17 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         assert.equal(pageRow.children[0].children[1].textContent, "Archives");
         assert.equal(pageRow.children[1].children[0].textContent, item.show);
         assert.equal(recentRow.children[0].children[1].textContent, "Видео");
-        assert.equal(recentRow.children[1].children.length, 2);
+        assert.equal(recentRow.children[1].children.length, 3);
         recentRow.children[1].children[1].click();
         assert.deepEqual(ui.openedTabs, ["https://v14.vost.pw/tip/tv/4056.html"]);
+        await recentRow.children[1].children[2].click();
+        assert.equal(ui.recent.children.length, 0);
         await pageRow.children[1].children[0].click();
         assert.equal(ui.files.children.length, 0);
         assert.equal(ui.pageSection.hidden, true);
         assert.deepEqual(requests, [
             { action: "list_downloads", page },
+            { action: "forget_download", id: 3 },
             { action: "show_download", page, id: 1 },
         ]);
     }
