@@ -2040,11 +2040,8 @@ impl Engine {
                 ensure!(!ids.is_empty(), "Не выбраны файлы");
                 let trashed = self.trash_items(&ids)?;
                 self.scan_at(Instant::now())?;
-                self.message = crate::i18n::format(
-                    lang,
-                    "notice.trashed",
-                    &[("count", trashed.to_string())],
-                );
+                self.message =
+                    crate::i18n::format(lang, "notice.trashed", &[("count", trashed.to_string())]);
             }
             "show_deferred" => {
                 self.db.execute("DELETE FROM deferred", [])?;

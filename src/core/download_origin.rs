@@ -247,7 +247,12 @@ fn sanitize_filename_title(raw: &str) -> String {
         .collect::<String>();
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
-    trimmed.chars().take(120).collect::<String>().trim_end().to_owned()
+    trimmed
+        .chars()
+        .take(120)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 fn has_episode_marker(title: &str) -> bool {
@@ -282,12 +287,12 @@ pub(super) fn numeric_renamed_filename(
     let name = path.file_name()?.to_str()?;
     let (stem, ext) =
         if let Some((s, e)) = super::moves::split_compound_extension(name, extra_extensions) {
-        (s, Some(e))
-    } else {
-        let ext = path.extension().and_then(|e| e.to_str());
-        let stem = path.file_stem().and_then(|s| s.to_str())?;
-        (stem, ext)
-    };
+            (s, Some(e))
+        } else {
+            let ext = path.extension().and_then(|e| e.to_str());
+            let stem = path.file_stem().and_then(|s| s.to_str())?;
+            (stem, ext)
+        };
     let digits = extract_numeric_id(stem)?;
     let clean = sanitize_filename_title(title);
     if clean.is_empty() {

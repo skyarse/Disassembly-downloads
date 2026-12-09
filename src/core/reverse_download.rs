@@ -726,6 +726,8 @@ mod tests {
         assert!(resolved[0].available);
 
         forget_in(&db, episode_id).unwrap();
-        assert!(recent_available(&db, Some(&history), 10).unwrap().is_empty());
+        assert!(recent_available(&db, Some(&history), 10)
+            .unwrap()
+            .is_empty());
     }
 }
