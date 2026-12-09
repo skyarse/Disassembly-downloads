@@ -26,7 +26,7 @@ fn record(path: &Path, relative: &Path, device: u64, digest: &mut Sha256) -> Res
     let name = bytes(relative);
     digest.update((name.len() as u64).to_le_bytes());
     digest.update(name);
-    digest.update(metadata.mode().to_le_bytes());
+    digest.update([if metadata.is_dir() { 1u8 } else { 2u8 }]);
     if metadata.is_dir() {
         let mut paths = fs::read_dir(path)?
             .map(|entry| entry.map(|e| e.path()))
@@ -41,7 +41,7 @@ fn record(path: &Path, relative: &Path, device: u64, digest: &mut Sha256) -> Res
             )?;
         }
     } else {
-        let value = Snapshot::read(&path)?;
+        let value = Snapshot::read(path)?;
         digest.update(value.stamp.size.to_le_bytes());
         digest.update(value.hash.as_bytes());
     }
@@ -67,6 +67,51 @@ pub(super) fn directory_snapshot(path: &Path, metadata: &fs::Metadata) -> Result
     })
 }
 
+fn best_effort_metadata(file: &File, metadata: &fs::Metadata) -> Result<()> {
+    match file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777)) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    match file.set_times(FileTimes::new().set_modified(metadata.modified()?)) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn make_writable(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    let mode = metadata.mode() & 0o777;
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
+
+pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
+    make_writable(path);
+    fs::remove_dir_all(path)
+}
+
 fn copy_regular(source: &Path, mut target: File) -> Result<()> {
     let mut source = OpenOptions::new()
         .read(true)
@@ -79,8 +124,7 @@ fn copy_regular(source: &Path, mut target: File) -> Result<()> {
         Stamp::of(&source.metadata()?) == Stamp::of(&before),
         "Исходник изменился при копировании"
     );
-    target.set_permissions(fs::Permissions::from_mode(before.mode() & 0o777))?;
-    target.set_times(FileTimes::new().set_modified(before.modified()?))?;
+    best_effort_metadata(&target, &before)?;
     target.sync_all()?;
     Ok(())
 }
@@ -117,8 +161,7 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
         }
     }
     let directory = File::open(target)?;
-    directory.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o777))?;
-    directory.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+    best_effort_metadata(&directory, &metadata)?;
     directory.sync_all()?;
     Ok(())
 }
@@ -126,7 +169,10 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
 pub(super) fn stage(source: &Path, temporary: &Path, expected: &Snapshot) -> Result<Snapshot> {
     if expected.directory {
         fs::create_dir(temporary)?;
-        copy_directory(source, temporary, expected.stamp.dev, 0)?;
+        if let Err(error) = copy_directory(source, temporary, expected.stamp.dev, 0) {
+            let _ = remove_tree(temporary);
+            return Err(error);
+        }
     } else {
         let staged = create_regular(temporary)?;
         let identity = staged.metadata()?;
@@ -139,11 +185,24 @@ pub(super) fn stage(source: &Path, temporary: &Path, expected: &Snapshot) -> Res
             return Err(error);
         }
     }
-    let snapshot = Snapshot::read(temporary)?;
-    ensure!(
-        expected.same_payload(&snapshot),
-        "Содержимое копии отличается от исходника"
-    );
+    let cleanup = || {
+        if expected.directory {
+            let _ = remove_tree(temporary);
+        } else {
+            let _ = fs::remove_file(temporary);
+        }
+    };
+    let snapshot = match Snapshot::read(temporary) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            cleanup();
+            return Err(error);
+        }
+    };
+    if !expected.same_payload(&snapshot) {
+        cleanup();
+        anyhow::bail!("Содержимое копии отличается от исходника");
+    }
     sync_dir(
         temporary
             .parent()

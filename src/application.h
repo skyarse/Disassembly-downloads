@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-inline std::unique_ptr<QGuiApplication> create_application(rust::Vec<rust::String> arguments, rust::Str version) {
+inline std::unique_ptr<QGuiApplication> create_application(rust::Vec<rust::String> arguments, rust::Str version, rust::Str display_name) {
     static std::vector<QByteArray> storage;
     static std::vector<char*> argv;
     static int argc;
@@ -19,7 +19,7 @@ inline std::unique_ptr<QGuiApplication> create_application(rust::Vec<rust::Strin
     auto app = std::make_unique<QApplication>(argc, argv.data());
     app->setQuitOnLastWindowClosed(false);
     QGuiApplication::setDesktopFileName(QStringLiteral("net.skyarse.DownloadsTriage"));
-    QGuiApplication::setApplicationDisplayName(QStringLiteral("Загрузки на разбор"));
+    QGuiApplication::setApplicationDisplayName(QString::fromUtf8(display_name.data(), static_cast<qsizetype>(display_name.size())));
     QCoreApplication::setApplicationVersion(QString::fromUtf8(version.data(), static_cast<qsizetype>(version.size())));
     app->setWindowIcon(QIcon(QStringLiteral(":/icons/app.svg")));
     return app;

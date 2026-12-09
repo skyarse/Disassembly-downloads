@@ -1,12 +1,11 @@
-use super::{bytes, Snapshot, Stamp};
+use super::{bytes, host_command, Snapshot, Stamp};
 use anyhow::{bail, ensure, Context, Result};
 use cxx_qt_lib::QUrl;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -36,20 +35,86 @@ pub(super) fn web_url(value: &str) -> String {
     }
 }
 
+fn is_tracking_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("utm_")
+        || matches!(
+            lower.as_str(),
+            "fbclid" | "gclid" | "yclid" | "mc_cid" | "mc_eid"
+        )
+}
+
+pub(super) fn page_url(value: &str) -> String {
+    let normalized = web_url(value);
+    let base = normalized.split('#').next().unwrap_or("");
+    let Some((prefix, query)) = base.split_once('?') else {
+        return base.to_owned();
+    };
+    let kept = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+            !key.is_empty() && !is_tracking_param(key)
+        })
+        .collect::<Vec<_>>();
+    if kept.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}?{}", kept.join("&"))
+    }
+}
+
+pub(super) fn url_host(value: &str) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    let host = QUrl::from(value).host_or_default().to_string();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+pub(super) fn open_readonly(state_directory: &Path) -> Option<Connection> {
+    let path = state_directory.join("download-origins.sqlite3");
+    if !crate::browser_bridge::path_exists(&path).unwrap_or(false) {
+        return None;
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = db.busy_timeout(Duration::from_secs(1));
+    Some(db)
+}
+
+pub(super) fn origin_for_file(
+    db: &Connection,
+    path: &Path,
+    stamp: &Stamp,
+) -> Option<(String, String)> {
+    if let Ok(found) = matching_current_stamp(db, stamp) {
+        if let Some(link) = found.into_iter().next() {
+            return Some((web_url(&link.page), web_url(&link.file)));
+        }
+    }
+    db.query_row(
+        "SELECT o.page,o.url FROM download_locations l
+         JOIN download_origins o ON o.rowid=l.origin
+         WHERE l.path=?1 AND o.size=?2 AND o.mtime=?3 AND o.ns=?4
+         ORDER BY o.rowid DESC LIMIT 1",
+        params![bytes(path), stamp.size, stamp.mtime, stamp.mtime_ns],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .ok()
+    .map(|(page, file)| (web_url(&page), web_url(&file)))
+}
+
 fn links(page: &str, file: &str) -> Links {
     let file = web_url(file);
-    let mut page = web_url(page);
+    let mut page = page_url(page);
     if page == file {
         page.clear();
     }
     Links { page, file }
 }
 
-pub(super) fn database() -> Result<Connection> {
-    let directory = dirs::data_local_dir()
-        .context("Не найдена папка данных")?
-        .join("downloads-triage");
-    fs::create_dir_all(&directory)?;
+fn database_in(directory: &Path) -> Result<Connection> {
+    fs::create_dir_all(directory)?;
     let path = directory.join("download-origins.sqlite3");
     OpenOptions::new()
         .write(true)
@@ -60,8 +125,16 @@ pub(super) fn database() -> Result<Connection> {
         .open(&path)?;
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(2))?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     create_tables(&db)?;
     Ok(db)
+}
+
+pub(super) fn database() -> Result<Connection> {
+    let directory = dirs::data_local_dir()
+        .context("Не найдена папка данных")?
+        .join("downloads-triage");
+    database_in(&directory)
 }
 
 pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
@@ -151,33 +224,43 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
 }
 
 pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> Result<()> {
+    let lang = crate::i18n::configured_language();
     ensure!(
         enabled(),
-        "Включите источники загрузок в настройках «Загрузок на разбор»."
+        "{}",
+        crate::i18n::text(lang, "err.origins_disabled")
     );
     ensure!(
         path.is_absolute(),
-        "Браузер не передал абсолютный путь файла"
+        "{}",
+        crate::i18n::text(lang, "err.origin_not_absolute")
     );
     let path = path
         .canonicalize()
-        .context("Скачанный файл уже перемещён или недоступен")?;
+        .with_context(|| crate::i18n::text(lang, "err.origin_moved"))?;
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(
         metadata.is_file() && size.is_none_or(|size| metadata.len() == size),
-        "Скачанный файл изменился или недоступен"
+        "{}",
+        crate::i18n::text(lang, "err.origin_file_changed")
     );
     let links = links(page, file);
     ensure!(
         !links.page.is_empty() || !links.file.is_empty(),
-        "Браузер не передал адрес загрузки"
+        "{}",
+        crate::i18n::text(lang, "err.origin_no_url")
     );
     let snapshot = Snapshot::read(&path)?;
     ensure!(
         snapshot.stamp == Stamp::of(&metadata) && !snapshot.directory,
-        "Файл изменился при сохранении источника"
+        "{}",
+        crate::i18n::text(lang, "err.origin_changed_while_saving")
     );
-    ensure!(enabled(), "Запоминание источников отключено");
+    ensure!(
+        enabled(),
+        "{}",
+        crate::i18n::text(lang, "err.origins_disabled")
+    );
     let mut db = database()?;
     let transaction = db.transaction()?;
     let origin = save(&transaction, &snapshot, &links)?;
@@ -189,9 +272,11 @@ pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> 
     Ok(())
 }
 
-pub(super) fn carry(source: &Snapshot, target: &Snapshot) -> Result<()> {
-    if !source.directory && enabled() {
-        let db = database()?;
+pub(super) fn carry_in(state_directory: &Path, source: &Snapshot, target: &Snapshot) -> Result<()> {
+    if !source.directory
+        && crate::browser_bridge::path_exists(&state_directory.join("download-origins.sqlite3"))?
+    {
+        let db = database_in(state_directory)?;
         for links in saved(&db, source, true)? {
             save(&db, target, &links)?;
         }
@@ -200,8 +285,13 @@ pub(super) fn carry(source: &Snapshot, target: &Snapshot) -> Result<()> {
 }
 
 fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
+    let lang = crate::i18n::configured_language();
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(metadata.is_file(), "Выберите обычный файл");
+    ensure!(
+        metadata.is_file(),
+        "{}",
+        crate::i18n::text(lang, "err.origin_regular_only")
+    );
     let stamp = Stamp::of(&metadata);
     let mut known = matching_current_stamp(db, &stamp)?;
     if known.is_empty()
@@ -229,21 +319,23 @@ fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
     urls.dedup();
     match urls.as_slice() {
         [url] if !url.is_empty() => Ok(url.clone()),
-        [] | [_] if as_page => bail!("Страница загрузки для этого файла не найдена. Если сохранился прямой адрес, его можно открыть действием «Открыть ссылку на файл»."),
-        [] | [_] => bail!("Ссылка на файл не найдена."),
-        _ => bail!("Найдено несколько источников для файлов с одинаковым содержимым."),
+        [] | [_] if as_page => bail!("{}", crate::i18n::text(lang, "err.page_not_found")),
+        [] | [_] => bail!("{}", crate::i18n::text(lang, "err.file_link_not_found")),
+        _ => bail!("{}", crate::i18n::text(lang, "err.multiple_origins")),
     }
 }
 
 pub(crate) fn open(path: &Path, as_page: bool) -> Result<()> {
+    let lang = crate::i18n::configured_language();
     let path = path.canonicalize()?;
     let url = lookup(&database()?, &path, as_page)?;
     ensure!(
-        Command::new("/usr/bin/xdg-open")
+        host_command("/usr/bin/xdg-open")
             .arg(url)
             .status()?
             .success(),
-        "Не удалось открыть браузер"
+        "{}",
+        crate::i18n::text(lang, "err.browser_open_failed")
     );
     Ok(())
 }
@@ -264,9 +356,10 @@ pub(crate) fn enabled() -> bool {
     menu().is_ok_and(|path| managed(&path))
 }
 
-pub(crate) fn set_enabled(executable: &Path, enable: bool) -> Result<()> {
+pub(crate) fn set_enabled(enable: bool) -> Result<()> {
     let path = menu()?;
     if enable {
+        let executable = crate::browser_bridge::executable()?;
         ensure!(
             !crate::browser_bridge::path_exists(&path)? || managed(&path),
             "Существующая запись Dolphin создана другим приложением"
@@ -275,24 +368,29 @@ pub(crate) fn set_enabled(executable: &Path, enable: bool) -> Result<()> {
             executable.is_absolute() && executable.is_file(),
             "Не найден исполняемый файл приложения"
         );
-        crate::browser_bridge::install(executable)?;
+        crate::browser_bridge::install(&executable)?;
+        return write_menu(&path, &executable);
     }
-    write_menu(&path, executable, enable)
+    remove_menu(&path)?;
+    crate::browser_bridge::uninstall()
 }
 
-fn write_menu(target: &Path, executable: &Path, enable: bool) -> Result<()> {
+fn remove_menu(target: &Path) -> Result<()> {
     if crate::browser_bridge::path_exists(target)? {
         ensure!(
             managed(target),
             "Существующая запись Dolphin создана другим приложением"
         );
-        if !enable {
-            return Ok(fs::remove_file(target)?);
-        }
+        fs::remove_file(target)?;
     }
-    if !enable {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn write_menu(target: &Path, executable: &Path) -> Result<()> {
+    ensure!(
+        !crate::browser_bridge::path_exists(target)? || managed(target),
+        "Существующая запись Dolphin создана другим приложением"
+    );
     let executable = crate::autostart::executable_argument(executable)?;
     let text = format!(
         r#"[Desktop Entry]
@@ -316,7 +414,7 @@ Icon=insert-link
 Exec=/usr/bin/env -- {executable} --open-download-file-url %f
 "#
     );
-    crate::browser_bridge::write_atomic(target, text.as_bytes(), 0o700)
+    crate::browser_bridge::refresh_file(target, text.as_bytes(), 0o700)
 }
 
 #[cfg(test)]
@@ -349,10 +447,8 @@ mod tests {
         save(&db, &Snapshot::read(&other_download).unwrap(), &other).unwrap();
         assert_eq!(lookup(&db, &other_download, true).unwrap(), other.page);
         assert!(lookup(&db, &copied, true).is_err());
-        assert!(lookup(&db, &unidentified, true)
-            .unwrap_err()
-            .to_string()
-            .contains("несколько"));
+        let ambiguous = lookup(&db, &unidentified, true).unwrap_err().to_string();
+        assert!(ambiguous.contains("несколько") || ambiguous.contains("Multiple"));
 
         fs::write(&copied, "changed data").unwrap();
         assert!(lookup(&db, &copied, true).is_err());
@@ -366,7 +462,7 @@ mod tests {
         let desktop = directory.path().join(MENU_NAME);
         let application = directory.path().join("Downloads Triage %.AppImage");
         fs::write(&application, "").unwrap();
-        write_menu(&desktop, &application, true).unwrap();
+        write_menu(&desktop, &application).unwrap();
         let content = fs::read_to_string(&desktop).unwrap();
         assert!(content.contains("MimeType=all/allfiles;"));
         assert!(content.contains("X-KDE-Protocols=file"));
@@ -375,9 +471,9 @@ mod tests {
             fs::metadata(&desktop).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        write_menu(&desktop, &application, false).unwrap();
+        remove_menu(&desktop).unwrap();
         assert!(!desktop.exists());
         fs::write(&desktop, "user data").unwrap();
-        assert!(write_menu(&desktop, &application, true).is_err());
+        assert!(write_menu(&desktop, &application).is_err());
     }
 }

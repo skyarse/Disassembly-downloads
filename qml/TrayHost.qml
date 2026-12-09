@@ -11,8 +11,19 @@ Item {
     property bool noTray: false
     property bool windowBusy: false
     property bool confirmOnOpen: false
+    property var strings: ({})
     readonly property bool lifecycleTest: Qt.application.arguments.includes("--tray-lifecycle-test")
     property int testOpens: 0
+
+    function tr(key, args) {
+        let text = (strings && strings[key] !== undefined) ? strings[key] : key
+        if (args) {
+            Object.keys(args).forEach(name => {
+                text = text.split("{" + name + "}").join(String(args[name]))
+            })
+        }
+        return text
+    }
 
     function openQueue() {
         worker.watching(true)
@@ -38,6 +49,7 @@ Item {
         id: worker
         onFinished: {
             let reply = JSON.parse(response)
+            if (reply.strings) host.strings = reply.strings
             if (reply.config) {
                 host.mode = reply.config.mode
                 host.root = reply.config.root
@@ -90,19 +102,21 @@ Item {
         id: tray
         visible: available
         icon.source: "qrc:/icons/app.svg"
-        tooltip: "Загрузки на разбор · " + (host.mode === "automatic" ? "автоматически" : host.mode === "paused" ? "пауза" : "вручную")
+        tooltip: host.tr("tray.tooltip", {
+            mode: host.tr(host.mode === "automatic" ? "tray.mode.automatic" : host.mode === "paused" ? "tray.mode.paused" : "tray.mode.manual")
+        })
         onActivated: function(reason) {
             if (reason !== Platform.SystemTrayIcon.Trigger && reason !== Platform.SystemTrayIcon.DoubleClick) return
             if (host.lifecycleTest && worker.windowRunning() && host.testOpens <= 10) worker.sendWindow('{"window_action":"close"}')
             else host.openQueue()
         }
         menu: Platform.Menu {
-            Platform.MenuItem { text: "Открыть очередь"; onTriggered: host.openQueue() }
-            Platform.MenuItem { text: "Открыть папку загрузок"; enabled: host.configured; onTriggered: Qt.openUrlExternally("file://" + host.root.split("/").map(encodeURIComponent).join("/")) }
+            Platform.MenuItem { text: host.tr("tray.open_queue"); onTriggered: host.openQueue() }
+            Platform.MenuItem { text: host.tr("tray.open_downloads"); enabled: host.configured; onTriggered: Qt.openUrlExternally("file://" + host.root.split("/").map(encodeURIComponent).join("/")) }
             Platform.MenuSeparator {}
-            Platform.MenuItem { text: host.mode === "automatic" ? "Приостановить сортировку" : "Продолжить автоматически"; enabled: host.configured && (!host.windowBusy || host.mode === "automatic"); onTriggered: host.toggleMode() }
+            Platform.MenuItem { text: host.tr(host.mode === "automatic" ? "tray.pause" : "tray.resume"); enabled: host.configured && (!host.windowBusy || host.mode === "automatic"); onTriggered: host.toggleMode() }
             Platform.MenuSeparator {}
-            Platform.MenuItem { text: "Завершить работу"; onTriggered: Qt.quit() }
+            Platform.MenuItem { text: host.tr("tray.quit"); onTriggered: Qt.quit() }
         }
     }
 }

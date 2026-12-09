@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -45,6 +45,13 @@ enum Query {
 enum Request {
     Query(Query),
     Download(DownloadMessage),
+}
+
+pub fn executable() -> Result<PathBuf> {
+    match std::env::var_os("APPIMAGE") {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => Ok(std::env::current_exe()?),
+    }
 }
 
 pub fn extension_directory() -> Result<PathBuf> {
@@ -95,10 +102,66 @@ fn registrations(home: &Path, config: &Path, wrapper: &Path) -> [(PathBuf, Value
     ]
 }
 
+fn is_owned_manifest(path: &Path) -> Result<bool> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&fs::read(path)?) else {
+        return Ok(false);
+    };
+    if value.get("name").and_then(Value::as_str) != Some(HOST) {
+        return Ok(false);
+    }
+    let firefox_ok = value
+        .get("allowed_extensions")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(FIREFOX_ID)));
+    let chromium_origin = format!("chrome-extension://{CHROMIUM_ID}/");
+    let chromium_ok = value
+        .get("allowed_origins")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.as_str() == Some(chromium_origin.as_str()))
+        });
+    Ok(firefox_ok || chromium_ok)
+}
+
 pub fn install(executable: &Path) -> Result<()> {
     let home = dirs::home_dir().context("Не найдена домашняя папка")?;
     let config = dirs::config_dir().context("Не найдена папка настроек")?;
     install_in(&home, &config, &data_directory()?, executable)
+}
+
+pub fn uninstall() -> Result<()> {
+    let home = dirs::home_dir().context("Не найдена домашняя папка")?;
+    let config = dirs::config_dir().context("Не найдена папка настроек")?;
+    uninstall_in(&home, &config, &data_directory()?)
+}
+
+fn uninstall_in(home: &Path, config: &Path, data: &Path) -> Result<()> {
+    let wrapper = data.join("browser-bridge");
+    for (path, _) in registrations(home, config, &wrapper) {
+        if path_exists(&path)? {
+            ensure!(
+                is_owned_manifest(&path)?,
+                "Файл для связи с браузером уже занят"
+            );
+            fs::remove_file(path)?;
+        }
+    }
+    if path_exists(&wrapper)? {
+        ensure!(
+            fs::symlink_metadata(&wrapper)?.is_file()
+                && fs::read_to_string(&wrapper)?
+                    .lines()
+                    .any(|line| line == WRAPPER_MARKER),
+            "Файл для запуска приложения из браузера уже занят"
+        );
+        fs::remove_file(wrapper)?;
+    }
+    Ok(())
 }
 
 fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Result<()> {
@@ -113,12 +176,10 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
     let quote = executable.replace('\'', "'\"'\"'");
     let script = format!("#!/bin/sh\n{WRAPPER_MARKER}\nexec '{quote}' --record-download\n");
     let manifests = registrations(home, config, &wrapper);
-    for (path, manifest) in &manifests {
+    for (path, _) in &manifests {
         if path_exists(path)? {
             ensure!(
-                fs::symlink_metadata(path)?.is_file()
-                    && serde_json::from_slice::<Value>(&fs::read(path)?)
-                        .is_ok_and(|value| value == *manifest),
+                is_owned_manifest(path)?,
                 "Файл для связи с браузером уже занят"
             );
         }
@@ -145,28 +206,36 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
         ),
     ] {
         let directory = extensions.join(browser);
-        write_atomic(&directory.join("manifest.json"), manifest, 0o600)?;
-        write_atomic(&directory.join("background.js"), background, 0o600)?;
+        refresh_file(&directory.join("manifest.json"), manifest, 0o600)?;
+        refresh_file(&directory.join("background.js"), background, 0o600)?;
+        for (name, content) in [
+            (
+                "popup.html",
+                include_bytes!("../browser-extension/popup.html").as_slice(),
+            ),
+            (
+                "popup.js",
+                include_bytes!("../browser-extension/popup.js").as_slice(),
+            ),
+            (
+                "popup.css",
+                include_bytes!("../browser-extension/popup.css").as_slice(),
+            ),
+            (
+                "_locales/en/messages.json",
+                include_bytes!("../browser-extension/_locales/en/messages.json").as_slice(),
+            ),
+            (
+                "_locales/ru/messages.json",
+                include_bytes!("../browser-extension/_locales/ru/messages.json").as_slice(),
+            ),
+        ] {
+            refresh_file(&directory.join(name), content, 0o600)?;
+        }
     }
-    for (name, content) in [
-        (
-            "popup.html",
-            include_bytes!("../browser-extension/popup.html").as_slice(),
-        ),
-        (
-            "popup.js",
-            include_bytes!("../browser-extension/popup.js").as_slice(),
-        ),
-        (
-            "popup.css",
-            include_bytes!("../browser-extension/popup.css").as_slice(),
-        ),
-    ] {
-        write_atomic(&extensions.join("firefox").join(name), content, 0o600)?;
-    }
-    write_atomic(&wrapper, script.as_bytes(), 0o700)?;
+    refresh_file(&wrapper, script.as_bytes(), 0o700)?;
     for (path, manifest) in manifests {
-        write_atomic(&path, &serde_json::to_vec_pretty(&manifest)?, 0o600)?;
+        refresh_file(&path, &serde_json::to_vec_pretty(&manifest)?, 0o600)?;
     }
     Ok(())
 }
@@ -177,6 +246,16 @@ pub(crate) fn path_exists(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(crate) fn refresh_file(path: &Path, content: &[u8], mode: u32) -> Result<()> {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o777 == mode)
+        && fs::read(path).is_ok_and(|existing| existing == content)
+    {
+        return Ok(());
+    }
+    write_atomic(path, content, mode)
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -251,7 +330,6 @@ fn handle(request: Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn browser_messages_are_framed_and_bounded() {
@@ -265,6 +343,39 @@ mod tests {
         assert_eq!(message.size, Some(42));
         assert!(read_message((MAX_MESSAGE_SIZE as u32 + 1).to_ne_bytes().as_slice()).is_err());
         assert!(read_message(&frame[..frame.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn installation_updates_launcher_after_appimage_moves() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("config");
+        let data = temp.path().join("data");
+        let old = temp.path().join("Old AppImage");
+        let new = temp.path().join("New AppImage");
+        let launcher = data.join("browser-bridge");
+
+        fs::write(&old, b"#!/bin/sh\nprintf old").unwrap();
+        fs::write(&new, b"#!/bin/sh\nprintf new").unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).unwrap();
+        install_in(&home, &config, &data, &old).unwrap();
+        fs::remove_file(&old).unwrap();
+        assert!(!std::process::Command::new(&launcher)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        install_in(&home, &config, &data, &new).unwrap();
+        let repaired = std::process::Command::new(&launcher).output().unwrap();
+        assert!(repaired.status.success());
+        assert_eq!(repaired.stdout, b"new");
+
+        let changed = fs::metadata(&launcher).unwrap().modified().unwrap();
+        install_in(&home, &config, &data, &new).unwrap();
+        assert_eq!(
+            fs::metadata(&launcher).unwrap().modified().unwrap(),
+            changed
+        );
     }
 
     #[test]
@@ -290,7 +401,39 @@ mod tests {
         assert!(data
             .join("browser-extensions/firefox/manifest.json")
             .is_file());
-        fs::write(firefox, "{}").unwrap();
+        assert!(data
+            .join("browser-extensions/chromium/popup.html")
+            .is_file());
+        assert!(data
+            .join("browser-extensions/firefox/_locales/en/messages.json")
+            .is_file());
+        assert!(data
+            .join("browser-extensions/chromium/_locales/ru/messages.json")
+            .is_file());
+        fs::write(&firefox, "{}").unwrap();
         assert!(install_in(&home, &config, &data, &app).is_err());
+        assert!(uninstall_in(&home, &config, &data).is_err());
+    }
+
+    #[test]
+    fn installation_updates_owned_manifest_and_uninstall_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = temp.path().join("config");
+        let old_data = temp.path().join("data-old");
+        let new_data = temp.path().join("data-new");
+        let app = temp.path().join("Downloads-Triage.AppImage");
+        install_in(&home, &config, &old_data, &app).unwrap();
+        install_in(&home, &config, &new_data, &app).unwrap();
+        let wrapper = new_data.join("browser-bridge");
+        let [(firefox, _), (chromium, _), (chrome, _)] = registrations(&home, &config, &wrapper);
+        assert!(fs::read_to_string(&firefox)
+            .unwrap()
+            .contains(&wrapper.to_string_lossy().into_owned()));
+        uninstall_in(&home, &config, &new_data).unwrap();
+        assert!(!firefox.exists());
+        assert!(!chromium.exists());
+        assert!(!chrome.exists());
+        assert!(!wrapper.exists());
     }
 }

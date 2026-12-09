@@ -1,66 +1,52 @@
-# Загрузки на разбор
+# Downloads Triage
 
-Локальное приложение для Fedora KDE Plasma с Wayland. Сортировка работает офлайн. Движок на Rust, интерфейс на Qt 6 / QML через CXX-Qt. Настройки хранятся в JSON, история в SQLite.
+Local desktop application for reviewing and sorting downloaded files on Fedora KDE Plasma (Wayland). Built with a Rust engine and a Qt 6 / QML interface via CXX-Qt; runs completely offline with JSON settings and a SQLite history journal.
 
-![Очередь файлов в приложении](docs/screenshot.png)
+![Downloads queue in the application](docs/screenshot.png)
 
-Снимок проверочной сборки с тестовыми файлами.
+*Preview capture from a verification build with sample files.*
 
-## Состояние
+## Quick Start (AppImage)
 
-Приложение просматривает верхний уровень входящих папок и переносит файлы вручную или автоматически, в том числе между дисками. В истории можно отменять переносы. Категории, исключения и порядок правил редактируются в интерфейсе. Настройки JSON можно импортировать и экспортировать. Есть светлая, тёмная и системная темы.
+1. Download `Downloads-Triage-x86_64.AppImage` from [GitHub Releases](https://github.com/skyarse/Disassembly-downloads/releases/latest).
+2. Make it executable in file properties (or `chmod +x Downloads-Triage-x86_64.AppImage`) and run it.
+3. Choose a watched downloads folder on first launch. Files are previewed first without moving anything.
 
-При первом запуске предлагается системная папка загрузок. До сохранения настроек обход не запускается. Файл становится доступен для подтверждения после минуты без изменения размера и времени записи с момента обнаружения. Символьные ссылки, папки и временные загрузки пропускаются. Скрытые файлы исключены начальным правилом, которое можно удалить в интерфейсе.
+For automatic updates on Linux, add the AppImage to [Gear Lever](https://github.com/mijorus/gearlever). Stable AppImages embed zsync update metadata (`Downloads-Triage-x86_64.AppImage.zsync`). Checksums (`SHA256SUMS`), the source commit, `Cargo.lock`, and packaging tool provenance (`BUILD_TOOLS.json`) are attached to each release. Development builds from `dev` are available in [GitHub Actions](https://github.com/skyarse/Disassembly-downloads/actions).
 
-Имя и расширение в одном правиле проверяются совместно. Исключения имеют приоритет, затем срабатывает первое активное правило. По умолчанию включён ручной режим. Перед включением автоматического режима приложение показывает подходящие файлы и просит подтверждение. Затем действие «Переместить» выполняется автоматически после ожидания готовности, а «Предложить» и незнакомые файлы остаются в очереди. Проверка идёт каждые 15 секунд независимо от открытого раздела. Импорт настроек и смена папки возвращают ручной режим.
+## Features
 
-В настройках можно добавить несколько входящих папок. Новые папки начинают в ручном режиме. Авторазбор включается отдельно для каждой папки, а кнопка «Включить авто» запускает их вместе после предпросмотра. Общая пауза действует на все папки. Привяжите правило к одному источнику или оставьте его общим. Путь категории отсчитывается от папки, откуда пришёл файл. Вложенные друг в друга входящие папки не поддерживаются.
+- **Manual and automatic sorting:** Starts in manual mode and previews matching files before enabling automatic sorting. Rules with the **Move** action run every 15 seconds after a 60-second stability wait; **Suggest** rules and unmatched files remain in the queue.
+- **Rules, exclusions, and categories:** Combine compound extensions (such as `tar.gz`, `tar.xz`), glob filename patterns, and download source domains. Exclusions take priority, followed by the first matching active rule.
+- **Multiple watched folders and cross-drive transfers:** Watch several top-level folders with per-folder auto-sort and **New files only** backlog protection. Categories can point to subfolders or existing directories on other drives, bound by persistent filesystem volume IDs.
+- **Safe transfers and undo:** Verifies file metadata and SHA-256 before moving, uses atomic `renameat2(RENAME_NOREPLACE)` to prevent overwrites, appends `(2)` on name collisions (preserving compound extensions), records intent in SQLite for crash recovery, and supports undoing individual files, bundles, or entire runs.
+- **Series seasons, bundles, and duplicates:** Groups matching subtitles with video files, sorts episodes into season folders (`S02E03` → `Season 02` / `Сезон 02`), supports explicit folder or multi-file bundles, and searches folders for content duplicates by SHA-256.
+- **System tray and autostart:** Closing an idle window unloads the UI process while background sorting continues in the tray. Login autostart updates its AppImage path automatically on launch.
+- **Languages and themes:** English and Russian interface with `System` auto-detection (English fallback) and `System`, `Light`, and `Dark` themes, all switching without restarting.
 
-«Только новые» оставляет файлы, уже лежащие в папке при включении настройки, на ручной разбор. Список таких файлов сохраняется при перезапуске. Если отключить настройку, приложение вернётся в ручной режим, чтобы старые файлы снова можно было проверить перед включением авто. Импорт JSON переносит правила и папки, а список старых файлов создаётся заново при включении настройки.
+## Browser Extension and Dolphin Integration
 
-Трей позволяет открыть очередь и папку загрузок, приостановить сортировку и выйти. При закрытии свободное окно выгружается, а сортировка продолжается в трее. При открытой форме или незавершённом выборе окно скрывается, чтобы сохранить ввод. Нажмите на значок, чтобы вернуться к очереди. Если трей недоступен, закрытие окна завершает приложение. Автозапуск включается отдельно в настройках и использует текущий путь AppImage: после перемещения AppImage отключите и снова включите автозапуск. При автозапуске с доступным треем окно создаётся только при открытии очереди.
+Open **Settings → Download sources**, enable browser integration, and click **Open extensions folder**:
 
-Перед переносом проверяются метаданные и SHA-256. Совпавшее имя получает суффикс `(2)`; операция переименования никогда не перезаписывает существующий файл. SQLite хранит намерение до переноса и помогает восстановить состояние после сбоя. Отмена проверяет файл и свободный исходный путь. Восстановленные файлы требуют ручного решения.
+- **Chrome / Chromium:** Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `chromium` folder.
+- **Firefox:** Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `manifest.json` from the `firefox` folder. Temporary add-ons last until Firefox restarts; permanent installation requires Mozilla signing.
 
-## AppImage
+What it provides (all stored locally; private/incognito downloads are ignored):
 
-Стабильные сборки x86_64 публикуются в [GitHub Releases](https://github.com/skyarse/Disassembly-downloads/releases/latest). Скачайте `Downloads-Triage-x86_64.AppImage`, разрешите выполнение в свойствах файла и откройте его. Контрольные суммы и идентификатор исходного коммита доступны рядом с файлом. Проверочные сборки ветки `dev` доступны в [GitHub Actions](https://github.com/skyarse/Disassembly-downloads/actions).
+- **Browser → Dolphin:** Click the extension icon on any web page in Firefox, Chrome, or Chromium to see files already downloaded from that page and click **Show in Dolphin**. The lookup follows moves made by Downloads Triage and captures the active tab URL when a site strips `Referer` across CDN redirects.
+- **Dolphin → Browser:** Right-click any tracked file in Dolphin and choose **Open Download Page** or **Open File Download Link**. Tracked files are still recognized after renaming or moving to another drive.
+- **In-app source visibility:** The queue displays the download source host with a button to open the original page, and sorting rules can filter by source domain.
 
-Стабильный AppImage содержит адрес обновлений для [Gear Lever](https://github.com/mijorus/gearlever). Добавьте AppImage в Gear Lever. В его настройках можно включить «Проверять обновления при запуске системы». При выходе новой версии Gear Lever покажет уведомление, а установку можно запустить в менеджере. Для замены AppImage без Gear Lever завершите приложение через трей. Настройки и история хранятся отдельно. Само приложение работает офлайн.
+When you move the AppImage, launching the moved AppImage repairs the browser bridge and autostart entries automatically. If needed, click **Repair browser connection** in Settings.
 
-Для проверки выберите отдельную тестовую папку и положите туда копию PNG и неизвестный ZIP. Просмотрите правило для PNG и включите автоматический режим. Через 60–75 секунд PNG должен оказаться в подпапке «Картинки», а ZIP — остаться в очереди. В «Истории» отмените перенос: PNG вернётся и будет ждать ручного решения. После проверки выберите настоящую папку загрузок и заново включите автоматический режим.
+## Settings and Data Paths
 
-## Настройки и история
+- Settings: `$XDG_CONFIG_HOME/downloads-triage/settings.json` (typically `~/.config/downloads-triage/settings.json`).
+- History journal: `$XDG_DATA_HOME/downloads-triage/history.sqlite3` (typically `~/.local/share/downloads-triage/history.sqlite3`).
+- Download origins database: `$XDG_DATA_HOME/downloads-triage/download-origins.sqlite3`.
+- Settings export requires a new filename and never overwrites existing files. Import validates the JSON before replacing settings and resets sorting to manual mode.
+- To back up history, quit the app from the tray and copy the entire data directory.
 
-- Настройки: `$XDG_CONFIG_HOME/downloads-triage/settings.json`, обычно `~/.config/downloads-triage/settings.json`.
-- История: `$XDG_DATA_HOME/downloads-triage/history.sqlite3`, обычно `~/.local/share/downloads-triage/history.sqlite3`.
-- Экспорт требует нового имени и не перезаписывает существующие файлы.
-- Импорт проверяет настройки перед заменой, автоматически файлы не перемещает.
-- Для резервной копии истории закройте приложение и скопируйте папку данных целиком.
+## License
 
-## Расширения, комплекты и папки назначения
-
-Поле «Расширения» принимает составные окончания, например `tar.gz` и `tar.xz`. Можно указать `zip, tar.gz` в одном правиле.
-
-Для переноса на другой диск по правилу выберите существующую папку во вкладке «Категории». При отключении диска приложение оставляет исходник на месте. После прерванного переноса проверьте его запись в истории.
-
-Для известного сериала задайте шаблон имени, папку тайтла и включите «Создавать папки по сезонам». Папка определяется по метке вроде `S02E03`. Подходящие субтитры из той же входящей папки образуют комплект с видео. Пауза загрузки больше минуты не означает её завершения. Для таких источников используйте папку завершённых файлов.
-
-Перед подтверждением переноса видны точные цели, включая суффиксы при совпадении имён. В истории доступна отмена комплекта или запуска. Кнопка «Дубликаты…» ищет совпадения по содержимому в выбранной папке. Игровую папку добавьте отдельно или выделите установщик с файлами данных и выберите «Перенести как комплект…».
-
-## Источники загрузок в Dolphin
-
-Начиная с версии 0.1.4 откройте «Настройки → Источники загрузок», включите связь с браузером и нажмите «Открыть папку расширений». Установите расширение для своего браузера:
-
-- В Chrome или Chromium откройте `chrome://extensions`, включите «Режим разработчика» и через «Загрузить распакованное расширение» выберите папку `chromium`.
-- В Firefox откройте `about:debugging#/runtime/this-firefox`, нажмите «Загрузить временное дополнение» и выберите `manifest.json` из папки `firefox`. Это тестовая установка до перезапуска браузера. Для постоянной установки требуется подпись Mozilla.
-
-Расширение передаёт путь файла и доступные адреса по завершении загрузки с любого сайта, в любую доступную папку. Всё хранится локально, включая SHA-256 уже учтённых файлов. Фоновая сортировка и открытое окно приложения для передачи ссылок не требуются. Для файлов из приватных окон источники не сохраняются.
-
-В Firefox откройте исходную страницу и нажмите иконку расширения. Под заголовком «Уже скачано» видны файлы, связанные именно с этим адресом. Кнопка «Показать в Dolphin» открывает файл по последнему пути из журнала сортировки. Если файл исчез или его диск отключён, запись остаётся видна. Старые записи подтягиваются из журнала сортировки или по пути из истории загрузок Firefox, когда совпадает отпечаток файла.
-
-В Dolphin выберите «Открыть страницу загрузки» или «Открыть ссылку на файл». Второе действие открывает прямой адрес и может запустить скачивание. Уже учтённый файл можно найти после переименования или переноса на другой диск. При нескольких возможных источниках действие сообщает о неоднозначности. Если перенесли AppImage, выключите и снова включите связь с браузером.
-
-## Лицензия
-
-GPL-3.0-only, см. [LICENSE](LICENSE). CXX-Qt — MIT / Apache-2.0, Qt — по лицензиям соответствующих модулей. Сведения и лицензии поставляемых компонентов входят в пакет сборки.
+Licensed under [GPL-3.0-only](LICENSE). CXX-Qt is licensed under MIT / Apache-2.0, and Qt is licensed under the terms of its respective modules. Bundled third-party license notices are included inside the AppImage.

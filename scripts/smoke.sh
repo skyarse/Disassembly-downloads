@@ -30,7 +30,7 @@ config_base.mkdir(parents=True)
 config = config_base / "downloads-triage"
 config.mkdir(parents=True)
 settings = {
-    "version": 1, "root": str(root),
+    "version": 1, "root": str(root), "language": "ru",
     "categories": [{"id": "pictures", "name": "Картинки", "folder": "Картинки"}],
     "rules": [{"id": "pictures", "name": "Изображения", "condition": {"extensions": ["png"], "pattern": ""}, "category_id": "pictures", "action": "move", "active": True}],
     "exclusions": [],

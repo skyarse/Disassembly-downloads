@@ -1,0 +1,62 @@
+name: Trivy Release Scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to scan (defaults to latest release)'
+        required: false
+        type: string
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/trivy-release-scan.yml'
+      - '.github/trivy-scan.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+      - name: Download release and run Trivy scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [[ -z "$tag" ]]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')
+          fi
+          echo "Scanning release: $tag"
+
+          work="$RUNNER_TEMP/release-scan"
+          mkdir -p "$work/repo" "$work/assets"
+
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$tag" > "$work/source.tar.gz"
+          tar -xzf "$work/source.tar.gz" --strip-components=1 -C "$work/repo"
+
+          gh release download "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$work/assets" \
+            --pattern '*.AppImage'
+
+          appimage=$(find "$work/assets" -maxdepth 1 -name '*.AppImage' | head -n 1)
+          test -n "$appimage"
+
+          bash .github/trivy-scan.sh \
+            --title "Trivy release scan (${tag})" \
+            --repo "$work/repo" \
+            --appimage "$appimage"

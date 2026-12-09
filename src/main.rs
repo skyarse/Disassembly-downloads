@@ -2,6 +2,7 @@ mod autostart;
 mod bridge;
 mod browser_bridge;
 mod core;
+mod i18n;
 mod window_link;
 
 use cxx_qt_lib::{QQmlApplicationEngine, QUrl};
@@ -19,20 +20,21 @@ fn main() {
             Some("--open-download-file-url") => Some(false),
             _ => None,
         } {
+            let lang = i18n::configured_language();
             let result = args
                 .next()
-                .ok_or_else(|| anyhow::anyhow!("Выберите файл"))
+                .ok_or_else(|| anyhow::anyhow!("{}", i18n::text(lang, "err.select_file")))
                 .and_then(|path| core::download_origin::open(std::path::Path::new(&path), as_page));
             if let Err(error) = result {
                 let message = error.to_string();
                 eprintln!("{message}");
-                let status = std::process::Command::new("/usr/bin/kdialog")
+                let status = core::host_command("/usr/bin/kdialog")
                     .arg("--sorry")
                     .arg(&message)
                     .status();
                 if !status.is_ok_and(|status| status.success()) {
-                    let _ = std::process::Command::new("/usr/bin/notify-send")
-                        .arg("Загрузки на разбор")
+                    let _ = core::host_command("/usr/bin/notify-send")
+                        .arg(i18n::text(lang, "app.name"))
                         .arg(message)
                         .status();
                 }
@@ -45,7 +47,9 @@ fn main() {
         std::env::set_var("QT_QUICK_CONTROLS_STYLE", "Basic");
     }
     let version = option_env!("DOWNLOADS_TRIAGE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-    let mut app = bridge::ffi::create_application(std::env::args().collect(), version);
+    let display_name = i18n::text(i18n::configured_language(), "app.name");
+    let mut app =
+        bridge::ffi::create_application(std::env::args().collect(), version, &display_name);
     let mut engine = QQmlApplicationEngine::new();
     let Some(engine) = engine.as_mut() else {
         std::process::exit(1)
