@@ -260,14 +260,51 @@ async function dropPending(id) {
     }
 }
 
-async function storePageMeta(pageUrl, title, episode) {
+function sanitizeEpisodesById(raw) {
+    if (!raw || typeof raw !== "object") return {};
+    const out = {};
+    let count = 0;
+    for (const [key, val] of Object.entries(raw)) {
+        if (count >= 200) break;
+        if (/^\d{5,}$/.test(key) && typeof val === "string") {
+            const clean = val.trim().slice(0, 64);
+            if (clean) {
+                out[key] = clean;
+                count++;
+            }
+        }
+    }
+    return out;
+}
+
+function extractDownloadVideoId(item) {
+    if (typeof item?.referrer === "string") {
+        const match = item.referrer.match(/[?&]play=(\d{5,})\b/);
+        if (match) return match[1];
+    }
+    if (typeof item?.filename === "string") {
+        const base = item.filename.split("/").pop() || "";
+        const match = base.match(/^[_-]?(\d{5,})(?:\s*\(\d+\))?(?:\.[^.]+)?$/);
+        if (match) return match[1];
+    }
+    for (const candidate of [item?.url, item?.finalUrl]) {
+        if (typeof candidate === "string") {
+            const match = candidate.match(/\/[_-]?(\d{5,})(?:\.[a-z0-9]+)?(?:[?#]|$)/i);
+            if (match) return match[1];
+        }
+    }
+    return "";
+}
+
+async function storePageMeta(pageUrl, title, episode, episodesById) {
     const cleanUrl = webAddress(pageUrl, true);
     if (!cleanUrl) return;
     const entry = {
         title: typeof title === "string" ? title.trim().slice(0, 200) : "",
         episode: typeof episode === "string" ? episode.trim().slice(0, 64) : "",
+        episodesById: sanitizeEpisodesById(episodesById),
     };
-    if (!entry.title && !entry.episode) return;
+    if (!entry.title && !entry.episode && !Object.keys(entry.episodesById).length) return;
     if (memoryPageMeta.size >= 200) {
         const oldest = memoryPageMeta.keys().next().value;
         if (oldest !== undefined) memoryPageMeta.delete(oldest);
@@ -294,14 +331,19 @@ async function readPageMeta(pageUrl) {
     return null;
 }
 
-async function resolveTitle(page, tabs) {
+async function resolveTitle(page, item, tabs) {
     if (!page) return "";
     const meta = await readPageMeta(page);
-    if (meta?.title && meta?.episode) {
-        return `${meta.title} — ${meta.episode}`;
+    const videoId = extractDownloadVideoId(item);
+    const matchedEpisode = (videoId && meta?.episodesById?.[videoId]) || meta?.episode || "";
+    if (meta?.title && matchedEpisode) {
+        return `${meta.title} — ${matchedEpisode}`;
     }
     if (meta?.title) return meta.title;
     const matchedTab = tabs.find(tab => tab.url === page && tab.title);
+    if (matchedTab && matchedEpisode) {
+        return `${matchedTab.title} — ${matchedEpisode}`;
+    }
     return matchedTab ? matchedTab.title : "";
 }
 
@@ -314,7 +356,7 @@ if (api.runtime?.onMessage?.addListener) {
     api.runtime.onMessage.addListener((message, sender) => {
         if (message?.type !== "page_meta" || sender?.tab?.incognito) return;
         const pageUrl = message.url || sender?.tab?.url || "";
-        storePageMeta(pageUrl, message.title, message.episode);
+        storePageMeta(pageUrl, message.title, message.episode, message.episodesById);
     });
 }
 
@@ -343,7 +385,7 @@ api.downloads.onChanged.addListener(async delta => {
         const resolved = resolvePage(item, file, tabs);
         const page = resolved === file ? "" : resolved;
         if (page || file) {
-            const title = await resolveTitle(page, tabs);
+            const title = await resolveTitle(page, item, tabs);
             const payload = {
                 path: item.filename,
                 page,

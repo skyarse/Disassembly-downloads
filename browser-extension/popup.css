@@ -95,3 +95,16 @@ button {
 .forget-btn {
     color: GrayText;
 }
+
+#footer {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid color-mix(in srgb, CanvasText 12%, Canvas);
+    display: flex;
+    justify-content: flex-end;
+}
+
+#restore-hidden {
+    font-size: 12px;
+    color: GrayText;
+}

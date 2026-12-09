@@ -629,7 +629,7 @@ fn file_identity(volume: &str, metadata: &fs::Metadata) -> String {
 fn from_bytes(value: Vec<u8>) -> PathBuf {
     OsString::from_vec(value).into()
 }
-fn present(path: &Path) -> bool {
+pub(super) fn present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 fn sync_dir(path: &Path) -> Result<()> {
@@ -703,7 +703,7 @@ fn safe_destination(root: &Path, input: &Path, create: bool) -> Result<PathBuf> 
     }
     Ok(path)
 }
-fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> {
+pub(super) fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> {
     let source_parent = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

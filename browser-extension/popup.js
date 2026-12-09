@@ -9,6 +9,8 @@ const list = document.getElementById("files");
 const recentSection = document.getElementById("recent-section");
 const recentHeading = document.getElementById("recent-heading");
 const recentList = document.getElementById("recent");
+const footer = document.getElementById("footer");
+const restoreButton = document.getElementById("restore-hidden");
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
 const messages = {
     en: {
@@ -29,6 +31,7 @@ const messages = {
         showInDolphinLabel: "Show in Dolphin: ",
         openSource: "Open source page",
         hideFromList: "Hide from list",
+        restoreHidden: "Show hidden",
     },
     ru: {
         title: "Загрузки на разбор",
@@ -48,6 +51,7 @@ const messages = {
         showInDolphinLabel: "Показать в Dolphin: ",
         openSource: "Открыть страницу загрузки",
         hideFromList: "Скрыть из списка",
+        restoreHidden: "Вернуть скрытые",
     },
 };
 
@@ -55,6 +59,7 @@ const state = {
     page: "",
     pageFiles: [],
     recentFiles: [],
+    hiddenCount: 0,
     query: "",
 };
 
@@ -217,6 +222,7 @@ function createRow(file, showSourceButton) {
         showMessage();
         try {
             await request({ action: "forget_download", id: file.id });
+            state.hiddenCount += 1;
             removeFileById(file.id);
         } catch (error) {
             describeError(error, false);
@@ -265,6 +271,11 @@ function renderState() {
     } else {
         summary.textContent = t("title");
     }
+
+    if (footer && restoreButton) {
+        footer.hidden = state.hiddenCount <= 0;
+        restoreButton.textContent = `${t("restoreHidden")} (${state.hiddenCount})`;
+    }
 }
 
 async function load(page) {
@@ -302,6 +313,9 @@ async function load(page) {
     state.page = page;
     state.pageFiles = (result.files || []).filter(file => file.available !== false);
     state.recentFiles = (result.recent || []).filter(file => file.available !== false);
+    state.hiddenCount = Number.isInteger(result.hidden_count) && result.hidden_count > 0
+        ? result.hidden_count
+        : 0;
     renderState();
 }
 
@@ -313,6 +327,20 @@ async function start() {
         filterInput.addEventListener("input", () => {
             state.query = filterInput.value || "";
             renderState();
+        });
+    }
+    if (restoreButton) {
+        restoreButton.addEventListener("click", async () => {
+            restoreButton.disabled = true;
+            showMessage();
+            try {
+                await request({ action: "restore_hidden" });
+                await load(state.page);
+            } catch (error) {
+                describeError(error, false);
+            } finally {
+                restoreButton.disabled = false;
+            }
         });
     }
     try {

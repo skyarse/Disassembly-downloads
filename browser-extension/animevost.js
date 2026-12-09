@@ -31,7 +31,58 @@
         return "";
     }
 
-    function detectActiveEpisode() {
+    function collectEpisodesById() {
+        const map = {};
+        let count = 0;
+        const add = (id, label) => {
+            if (!id || !label || map[id] || count >= 200) return;
+            map[id] = label;
+            count++;
+        };
+
+        for (const el of document.querySelectorAll("#items div, #items span, #items a, .epizode, [onclick]")) {
+            const label = extractEpisodeText(el);
+            if (!label) continue;
+            const sources = [
+                el.getAttribute?.("onclick") || "",
+                el.id || "",
+                el.getAttribute?.("data-id") || "",
+                el.getAttribute?.("href") || "",
+            ];
+            for (const src of sources) {
+                const match = src.match(/\b(\d{5,})\b/);
+                if (match) {
+                    add(match[1], label);
+                    break;
+                }
+            }
+        }
+
+        const scriptPattern = /["']([^"']{1,48})["']\s*:\s*["'](\d{5,})["']/g;
+        for (const script of document.querySelectorAll("script:not([src])")) {
+            const text = script.textContent || "";
+            if (!text.includes("серия") && !text.includes("OVA") && !text.includes("спешл")) {
+                continue;
+            }
+            let match;
+            while ((match = scriptPattern.exec(text)) !== null) {
+                const label = match[1].replace(/\s+/g, " ").trim();
+                if (/(?:\b\d+\s*(?:серия|серии|эпизод|ova|ова|спешл|special|фильм)\b|\b(?:серия|эпизод|ova|ова|спешл|special)\s*\d+\b)/i.test(label)) {
+                    add(match[2], label);
+                }
+            }
+        }
+        return map;
+    }
+
+    function detectActiveEpisode(episodesById) {
+        for (const frame of document.querySelectorAll("iframe[src]")) {
+            const src = frame.getAttribute("src") || "";
+            const match = src.match(/[?&]play=(\d{5,})\b/);
+            if (match && episodesById[match[1]]) {
+                return episodesById[match[1]];
+            }
+        }
         const activeSelectors = [
             "#items .epizode.active",
             "#items .active",
@@ -68,9 +119,10 @@
     let lastSent = "";
     function report(explicitEpisode = "") {
         const title = extractTitle();
-        const episode = explicitEpisode || detectActiveEpisode();
-        if (!title && !episode) return;
-        const signature = `${title}\0${episode}`;
+        const episodesById = collectEpisodesById();
+        const episode = explicitEpisode || detectActiveEpisode(episodesById);
+        if (!title && !episode && !Object.keys(episodesById).length) return;
+        const signature = JSON.stringify([title, episode, episodesById]);
         if (signature === lastSent) return;
         lastSent = signature;
         try {
@@ -79,6 +131,7 @@
                 url: location.href,
                 title,
                 episode,
+                episodesById,
             });
         } catch {}
     }
@@ -89,10 +142,11 @@
         if (ep) {
             report(ep);
         } else {
-            setTimeout(() => report(), 150);
+            setTimeout(() => report(), 200);
         }
     }, true);
 
     report();
     setTimeout(() => report(), 800);
+    setTimeout(() => report(), 2000);
 })();

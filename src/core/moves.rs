@@ -25,7 +25,7 @@ pub(super) fn split_compound_extension<'a>(
         .max_by_key(|(_, ext)| ext.len())
 }
 
-fn numbered_name(
+pub(super) fn numbered_name(
     source: &Path,
     primary: Option<&Path>,
     number: usize,

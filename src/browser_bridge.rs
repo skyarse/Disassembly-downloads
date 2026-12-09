@@ -45,6 +45,7 @@ enum Query {
     ForgetDownload {
         id: i64,
     },
+    RestoreHidden,
 }
 
 #[derive(Deserialize)]
@@ -373,6 +374,10 @@ fn handle(request: Request) -> Result<Value> {
         }
         Request::Query(Query::ForgetDownload { id }) => {
             reverse_download::forget(id)?;
+            Ok(json!({"ok": true}))
+        }
+        Request::Query(Query::RestoreHidden) => {
+            reverse_download::restore_hidden()?;
             Ok(json!({"ok": true}))
         }
     }
