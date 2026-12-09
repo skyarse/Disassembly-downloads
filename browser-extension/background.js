@@ -127,19 +127,24 @@ function pickMatchingTab(tabs, predicate, excludeUrl) {
 
 function resolvePage(item, file, tabs) {
     const referrer = webAddress(item.referrer, true);
-    if (referrer && !isOriginOnly(referrer)) return referrer;
     if (referrer) {
-        try {
-            const refOrigin = new URL(referrer).origin;
-            const matched = pickMatchingTab(
-                tabs,
-                url => url.origin === refOrigin && !isOriginOnly(url.href),
-                file,
-            );
-            return matched || referrer;
-        } catch {
+        if (!isOriginOnly(referrer) && tabs.some(tab => tab.url === referrer)) {
             return referrer;
         }
+        try {
+            const refUrl = new URL(referrer);
+            const matched = pickMatchingTab(
+                tabs,
+                url => url.origin === refUrl.origin && !isOriginOnly(url.href),
+                file,
+            ) || pickMatchingTab(
+                tabs,
+                url => sameSite(url.hostname, refUrl.hostname) && !isOriginOnly(url.href),
+                file,
+            );
+            if (matched) return matched;
+        } catch {}
+        return referrer;
     }
     const blobOrigin = extractBlobOrigin(item.url) || extractBlobOrigin(item.finalUrl);
     if (blobOrigin) {
