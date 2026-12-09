@@ -1042,7 +1042,9 @@ impl Engine {
                 })
                 .collect::<Vec<_>>();
             if !stale.is_empty() {
-                let mut delete = self.db.prepare(&format!("DELETE FROM {table} WHERE path=?1"))?;
+                let mut delete = self
+                    .db
+                    .prepare(&format!("DELETE FROM {table} WHERE path=?1"))?;
                 for raw in stale {
                     delete.execute([raw])?;
                 }
@@ -2911,7 +2913,10 @@ mod tests {
         let (_temp, mut engine) = fixture();
         engine.config.mode = "automatic".into();
         engine.pause_guard.store(true, Ordering::Release);
-        let reply = command(&mut engine, json!({"op": "set_mode", "mode": "invalid_mode"}));
+        let reply = command(
+            &mut engine,
+            json!({"op": "set_mode", "mode": "invalid_mode"}),
+        );
         assert!(!reply["error"].as_str().unwrap().is_empty());
         assert!(!engine.pause_guard.load(Ordering::Acquire));
         fs::write(engine.config.root.join("image.png"), b"image").unwrap();

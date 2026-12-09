@@ -262,11 +262,7 @@ pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> 
     Ok(())
 }
 
-pub(super) fn carry_in(
-    state_directory: &Path,
-    source: &Snapshot,
-    target: &Snapshot,
-) -> Result<()> {
+pub(super) fn carry_in(state_directory: &Path, source: &Snapshot, target: &Snapshot) -> Result<()> {
     if !source.directory
         && crate::browser_bridge::path_exists(&state_directory.join("download-origins.sqlite3"))?
     {
