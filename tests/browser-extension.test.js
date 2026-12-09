@@ -6,10 +6,13 @@ const { runInNewContext } = require("node:vm");
 
 const background = readFileSync("browser-extension/background.js", "utf8");
 
-function start(browser, item, sendNativeMessage, activeTab = null, locale = "en-US") {
+function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US", sessionStore = null) {
     let onChanged;
     let onCreated;
     const badges = [];
+    const getTabs = typeof tabsInput === "function"
+        ? tabsInput
+        : () => (Array.isArray(tabsInput) ? tabsInput : (tabsInput ? [tabsInput] : []));
     const api = {
         i18n: { getUILanguage: () => locale },
         downloads: {
@@ -18,7 +21,7 @@ function start(browser, item, sendNativeMessage, activeTab = null, locale = "en-
             search: async ({ id }) => id === 7 ? [item] : [],
         },
         tabs: {
-            query: async () => activeTab ? [activeTab] : [],
+            query: async () => getTabs(),
         },
         runtime: { sendNativeMessage },
         action: {
@@ -26,6 +29,15 @@ function start(browser, item, sendNativeMessage, activeTab = null, locale = "en-
             setTitle: async () => {},
         },
     };
+    if (sessionStore) {
+        api.storage = {
+            session: {
+                set: async values => { Object.assign(sessionStore, values); },
+                get: async key => ({ [key]: sessionStore[key] }),
+                remove: async key => { delete sessionStore[key]; },
+            },
+        };
+    }
     runInNewContext(background, { [browser]: api, URL });
     return { handler: onChanged, onCreated, badges };
 }
@@ -54,26 +66,93 @@ test("sends the original page, download URL and destination only after completio
     assert.deepEqual(badges, [""]);
 });
 
-test("uses active tab URL when referrer is missing or stripped to bare origin", async () => {
+test("matches background source tab by origin even after switching tabs and across MV3 restarts", async () => {
     const sent = [];
-    const { handler, onCreated } = start("chrome", {
+    const sessionStore = {};
+    const item = {
         id: 7,
         filename: "/home/user/Downloads/app.AppImage",
         url: "https://objects.githubusercontent.com/release/app.AppImage",
         referrer: "https://github.com/",
         fileSize: 100,
+    };
+    const first = start("chrome", item, async () => ({ ok: true }), [
+        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 300 },
+        {
+            url: "https://github.com/skyarse/Disassembly-downloads/releases/tag/v0.1.5?utm_medium=social#assets",
+            active: false,
+            lastAccessed: 200,
+        },
+    ], "en-US", sessionStore);
+    await first.onCreated({ id: 7, incognito: false });
+    const restarted = start("chrome", item, async (_, payload) => {
+        sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, [
+        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 400 },
+    ], "en-US", sessionStore);
+    await restarted.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(
+        sent[0].page,
+        "https://github.com/skyarse/Disassembly-downloads/releases/tag/v0.1.5"
+    );
+    assert.deepEqual(sessionStore, {});
+});
+
+test("resolves blob and same-site downloads without attaching unrelated active tabs", async () => {
+    const sent = [];
+    const openTabs = [
+        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 500 },
+        { url: "https://v2.vost.pw/tip/tv/3485-sword.html", active: false, lastAccessed: 400 },
+    ];
+    const blobRun = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/133337474.mp4",
+        url: "blob:https://v2.vost.pw/550e8400-e29b-41d4-a716-446655440000",
+        referrer: "",
+        fileSize: 149000000,
     }, async (_, payload) => {
         sent.push(JSON.parse(JSON.stringify(payload)));
         return { ok: true };
-    }, {
-        url: "https://github.com/skyarse/Disassembly-downloads/releases/tag/v0.1.4?utm_medium=social#assets",
+    }, openTabs);
+    await blobRun.onCreated({ id: 7, incognito: false });
+    await blobRun.handler({ id: 7, state: { current: "complete" } });
+    assert.deepEqual(sent[0], {
+        path: "/home/user/Downloads/133337474.mp4",
+        page: "https://v2.vost.pw/tip/tv/3485-sword.html",
+        file: "",
+        size: 149000000,
     });
-    await onCreated({ id: 7, incognito: false });
-    await handler({ id: 7, state: { current: "complete" } });
-    assert.equal(
-        sent[0].page,
-        "https://github.com/skyarse/Disassembly-downloads/releases/tag/v0.1.4"
-    );
+
+    const sameSiteRun = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/ep2.mp4",
+        url: "https://d2.vost.pw/133337474.mp4",
+        referrer: "",
+        fileSize: 149000000,
+    }, async (_, payload) => {
+        sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, openTabs);
+    await sameSiteRun.onCreated({ id: 7, incognito: false });
+    await sameSiteRun.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(sent[1].page, "https://v2.vost.pw/tip/tv/3485-sword.html");
+    assert.equal(sent[1].file, "https://d2.vost.pw/133337474.mp4");
+
+    const unrelatedRun = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/random.bin",
+        url: "https://unrelated-cdn.example/random.bin",
+        referrer: "",
+        fileSize: 42,
+    }, async (_, payload) => {
+        sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, openTabs);
+    await unrelatedRun.onCreated({ id: 7, incognito: false });
+    await unrelatedRun.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(sent[2].page, "");
+    assert.equal(sent[2].file, "https://unrelated-cdn.example/random.bin");
 });
 
 test("ignores private downloads and reports an unavailable bridge", async () => {
@@ -108,8 +187,8 @@ test("browser manifests agree with the native messaging allowlist and locale cat
         .digest("hex").slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
     assert.ok(bridge.includes('"' + chromiumId + '"'));
     assert.ok(bridge.includes('"' + firefox.browser_specific_settings.gecko.id + '"'));
-    assert.deepEqual(firefox.permissions, ["downloads", "nativeMessaging", "tabs"]);
-    assert.deepEqual(chromium.permissions, ["downloads", "nativeMessaging", "tabs"]);
+    assert.deepEqual(firefox.permissions, ["downloads", "nativeMessaging", "storage", "tabs"]);
+    assert.deepEqual(chromium.permissions, ["downloads", "nativeMessaging", "storage", "tabs"]);
     assert.equal(chromium.action.default_popup, "popup.html");
     assert.equal(firefox.default_locale, "en");
     assert.equal(chromium.default_locale, "en");
