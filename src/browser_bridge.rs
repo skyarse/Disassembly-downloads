@@ -164,17 +164,32 @@ fn uninstall_in(home: &Path, config: &Path, data: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Result<()> {
-    let wrapper = data.join("browser-bridge");
-    let executable = executable
+fn shell_quote(path: &Path) -> Result<String> {
+    let text = path
         .to_str()
         .context("Путь приложения должен быть в UTF-8")?;
-    ensure!(
-        !executable.contains(['\n', '\r']),
-        "Недопустимый путь приложения"
+    ensure!(!text.contains(['\n', '\r']), "Недопустимый путь приложения");
+    Ok(text.replace('\'', "'\"'\"'"))
+}
+
+fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Result<()> {
+    let wrapper = data.join("browser-bridge");
+    let data_home = data.parent().unwrap_or(home);
+    let quoted_data_home = shell_quote(data_home)?;
+    let quoted_config_home = shell_quote(config)?;
+    let quote = shell_quote(executable)?;
+    let script = format!(
+        "#!/bin/sh\n\
+         {WRAPPER_MARKER}\n\
+         if [ -f /.flatpak-info ]; then\n\
+           export XDG_DATA_HOME='{quoted_data_home}'\n\
+           export XDG_CONFIG_HOME='{quoted_config_home}'\n\
+           export APPIMAGE_EXTRACT_AND_RUN=1\n\
+         elif ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then\n\
+           export APPIMAGE_EXTRACT_AND_RUN=1\n\
+         fi\n\
+         exec '{quote}' --record-download\n"
     );
-    let quote = executable.replace('\'', "'\"'\"'");
-    let script = format!("#!/bin/sh\n{WRAPPER_MARKER}\nexec '{quote}' --record-download\n");
     let manifests = registrations(home, config, &wrapper);
     for (path, _) in &manifests {
         if path_exists(path)? {
@@ -435,5 +450,42 @@ mod tests {
         assert!(!chromium.exists());
         assert!(!chrome.exists());
         assert!(!wrapper.exists());
+    }
+
+    #[test]
+    fn wrapper_enables_extract_and_run_without_fusermount_and_preserves_host_xdg() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = home.join(".config");
+        let data = home.join(".local/share/downloads-triage");
+        let app = temp.path().join("Mock.AppImage");
+        let wrapper = data.join("browser-bridge");
+
+        fs::write(
+            &app,
+            b"#!/bin/sh\nprintf '%s' \"$APPIMAGE_EXTRACT_AND_RUN\"",
+        )
+        .unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        install_in(&home, &config, &data, &app).unwrap();
+
+        let script = fs::read_to_string(&wrapper).unwrap();
+        assert!(script.contains("/.flatpak-info"));
+        assert!(script.contains(&format!(
+            "export XDG_DATA_HOME='{}'",
+            home.join(".local/share").display()
+        )));
+        assert!(script.contains(&format!("export XDG_CONFIG_HOME='{}'", config.display())));
+
+        let empty_path = temp.path().join("empty-bin");
+        fs::create_dir(&empty_path).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg(&wrapper)
+            .env("PATH", &empty_path)
+            .env_remove("APPIMAGE_EXTRACT_AND_RUN")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"1");
     }
 }

@@ -1,7 +1,18 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
-const pendingPages = new Map();
+const memoryPending = new Map();
+const pendingPrefix = "pending:";
+const maxStoredTabs = 100;
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
+const multiPartSuffixes = new Set([
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au",
+    "co.jp", "ne.jp", "or.jp",
+    "com.br", "com.cn", "com.tw", "com.ua", "com.tr", "com.mx",
+    "org.ru", "net.ru", "pp.ru", "spb.ru", "msk.ru",
+    "github.io", "gitlab.io", "pages.dev", "netlify.app", "vercel.app",
+    "amazonaws.com", "cloudfront.net", "googleusercontent.com",
+]);
 const messages = {
     en: {
         title: "Downloads Triage",
@@ -45,6 +56,21 @@ function webAddress(value, cleanPage = false) {
     }
 }
 
+function extractBlobOrigin(value) {
+    if (typeof value !== "string" || value.length > 16384 || !/^blob:/i.test(value)) {
+        return "";
+    }
+    try {
+        const inner = new URL(value.slice(5));
+        if (!["http:", "https:"].includes(inner.protocol) || inner.username || inner.password) {
+            return "";
+        }
+        return inner.origin && inner.origin !== "null" ? inner.origin : "";
+    } catch {
+        return "";
+    }
+}
+
 function isOriginOnly(address) {
     try {
         const url = new URL(address);
@@ -54,39 +80,176 @@ function isOriginOnly(address) {
     }
 }
 
-function resolvePage(referrer, capturedPage) {
-    if (!referrer) return capturedPage;
-    if (!capturedPage || !isOriginOnly(referrer)) return referrer;
-    try {
-        const refUrl = new URL(referrer);
-        const tabUrl = new URL(capturedPage);
-        if (tabUrl.origin === refUrl.origin && (tabUrl.pathname !== "/" || tabUrl.search)) {
-            return capturedPage;
-        }
-    } catch {}
-    return referrer;
-}
-
-async function captureActivePage() {
-    if (!api.tabs?.query) return "";
-    try {
-        let tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
-        if (!tabs?.length) tabs = await api.tabs.query({ active: true, currentWindow: true });
-        const tab = tabs?.[0];
-        if (!tab || tab.incognito) return "";
-        return webAddress(tab.url, true);
-    } catch {
+function siteKey(hostname) {
+    const normalized = (hostname || "").toLowerCase().replace(/\.$/, "");
+    if (!normalized || normalized === "localhost" || /^[0-9.]+$/.test(normalized) || normalized.includes(":")) {
         return "";
     }
+    const parts = normalized.split(".").filter(Boolean);
+    if (parts.length < 2) return "";
+    const lastTwo = parts.slice(-2).join(".");
+    if (multiPartSuffixes.has(lastTwo)) {
+        return parts.length >= 3 ? parts.slice(-3).join(".") : "";
+    }
+    return lastTwo;
 }
 
-function rememberPending(id, page) {
-    if (!page) return;
-    if (pendingPages.size >= 500) {
-        const oldest = pendingPages.keys().next().value;
-        if (oldest !== undefined) pendingPages.delete(oldest);
+function sameSite(leftHost, rightHost) {
+    const left = siteKey(leftHost);
+    return Boolean(left && left === siteKey(rightHost));
+}
+
+function pickMatchingTab(tabs, predicate, excludeUrl) {
+    let best = null;
+    for (const tab of tabs) {
+        if (!tab?.url || tab.url === excludeUrl) continue;
+        let parsed;
+        try {
+            parsed = new URL(tab.url);
+        } catch {
+            continue;
+        }
+        if (!predicate(parsed)) continue;
+        const specific = !isOriginOnly(parsed.href);
+        if (
+            !best
+            || (specific && !best.specific)
+            || (specific === best.specific && (
+                tab.lastAccessed > best.lastAccessed
+                || (tab.lastAccessed === best.lastAccessed && tab.active && !best.active)
+            ))
+        ) {
+            best = { url: tab.url, specific, lastAccessed: tab.lastAccessed || 0, active: Boolean(tab.active) };
+        }
     }
-    pendingPages.set(id, page);
+    return best ? best.url : "";
+}
+
+function resolvePage(item, file, tabs) {
+    const referrer = webAddress(item.referrer, true);
+    if (referrer && !isOriginOnly(referrer)) return referrer;
+    if (referrer) {
+        try {
+            const refOrigin = new URL(referrer).origin;
+            const matched = pickMatchingTab(
+                tabs,
+                url => url.origin === refOrigin && !isOriginOnly(url.href),
+                file,
+            );
+            return matched || referrer;
+        } catch {
+            return referrer;
+        }
+    }
+    const blobOrigin = extractBlobOrigin(item.url) || extractBlobOrigin(item.finalUrl);
+    if (blobOrigin) {
+        try {
+            const blobUrl = new URL(blobOrigin);
+            return (
+                pickMatchingTab(tabs, url => url.origin === blobOrigin, file)
+                || pickMatchingTab(tabs, url => sameSite(url.hostname, blobUrl.hostname), file)
+                || (blobOrigin + "/")
+            );
+        } catch {
+            return "";
+        }
+    }
+    if (file) {
+        try {
+            const fileUrl = new URL(file);
+            return (
+                pickMatchingTab(tabs, url => url.origin === fileUrl.origin, file)
+                || pickMatchingTab(tabs, url => sameSite(url.hostname, fileUrl.hostname), file)
+                || ""
+            );
+        } catch {
+            return "";
+        }
+    }
+    return "";
+}
+
+async function snapshotTabs() {
+    if (!api.tabs?.query) return [];
+    try {
+        const raw = await api.tabs.query({});
+        if (!Array.isArray(raw)) return [];
+        const byUrl = new Map();
+        for (const tab of raw) {
+            if (!tab || tab.incognito) continue;
+            const url = webAddress(tab.url, true);
+            if (!url) continue;
+            const entry = {
+                url,
+                active: Boolean(tab.active),
+                lastAccessed: Number.isFinite(tab.lastAccessed) ? tab.lastAccessed : 0,
+            };
+            const existing = byUrl.get(url);
+            if (!existing || entry.lastAccessed > existing.lastAccessed || (entry.active && !existing.active)) {
+                byUrl.set(url, entry);
+            }
+        }
+        return [...byUrl.values()]
+            .sort((a, b) => (b.lastAccessed - a.lastAccessed) || (Number(b.active) - Number(a.active)))
+            .slice(0, maxStoredTabs);
+    } catch {
+        return [];
+    }
+}
+
+function mergeTabs(primary, secondary) {
+    const merged = new Map();
+    for (const tab of [...secondary, ...primary]) {
+        if (!tab?.url) continue;
+        const existing = merged.get(tab.url);
+        if (!existing || tab.lastAccessed >= existing.lastAccessed) {
+            merged.set(tab.url, tab);
+        }
+    }
+    return [...merged.values()];
+}
+
+async function storePending(id, tabs) {
+    if (!tabs.length) return;
+    const key = pendingPrefix + id;
+    if (api.storage?.session?.set) {
+        try {
+            await api.storage.session.set({ [key]: tabs });
+            return;
+        } catch {}
+    }
+    if (memoryPending.size >= 200) {
+        const oldest = memoryPending.keys().next().value;
+        if (oldest !== undefined) memoryPending.delete(oldest);
+    }
+    memoryPending.set(id, tabs);
+}
+
+async function takePending(id) {
+    const key = pendingPrefix + id;
+    let saved = memoryPending.get(id) || [];
+    memoryPending.delete(id);
+    if (api.storage?.session?.get) {
+        try {
+            const data = await api.storage.session.get(key);
+            if (Array.isArray(data?.[key]) && data[key].length) {
+                saved = data[key];
+            }
+            if (api.storage.session.remove) {
+                await api.storage.session.remove(key);
+            }
+        } catch {}
+    }
+    return saved;
+}
+
+async function dropPending(id) {
+    memoryPending.delete(id);
+    if (api.storage?.session?.remove) {
+        try {
+            await api.storage.session.remove(pendingPrefix + id);
+        } catch {}
+    }
 }
 
 async function status(error = "") {
@@ -97,26 +260,26 @@ async function status(error = "") {
 if (api.downloads.onCreated) {
     api.downloads.onCreated.addListener(async item => {
         if (!item || item.incognito || typeof item.id !== "number") return;
-        const page = await captureActivePage();
-        rememberPending(item.id, page);
+        const tabs = await snapshotTabs();
+        await storePending(item.id, tabs);
     });
 }
 
 api.downloads.onChanged.addListener(async delta => {
     if (delta.state?.current === "interrupted") {
-        pendingPages.delete(delta.id);
+        await dropPending(delta.id);
         return;
     }
     if (delta.state?.current !== "complete") return;
-    const capturedPage = pendingPages.get(delta.id) || "";
-    pendingPages.delete(delta.id);
+    const savedTabs = await takePending(delta.id);
     try {
         const [item] = await api.downloads.search({ id: delta.id });
         if (!item || item.incognito || !item.filename?.startsWith("/")) return;
 
+        const currentTabs = await snapshotTabs();
+        const tabs = mergeTabs(savedTabs, currentTabs);
         const file = webAddress(item.url) || webAddress(item.finalUrl);
-        const referrer = webAddress(item.referrer, true);
-        const resolved = resolvePage(referrer, capturedPage);
+        const resolved = resolvePage(item, file, tabs);
         const page = resolved === file ? "" : resolved;
         if (page || file) {
             const response = await api.runtime.sendNativeMessage(host, {
