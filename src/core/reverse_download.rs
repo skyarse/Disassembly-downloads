@@ -20,6 +20,7 @@ pub(crate) struct Candidate {
 
 struct Origin {
     id: i64,
+    page: String,
     url: String,
     snapshot: Snapshot,
     path: Option<PathBuf>,
@@ -29,17 +30,23 @@ struct Origin {
 struct Entry {
     id: i64,
     name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    folder: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    page: String,
     available: bool,
 }
 
 #[derive(Serialize)]
 pub(crate) struct PageDownloads {
     files: Vec<Entry>,
+    recent: Vec<Entry>,
     legacy_urls: Vec<String>,
 }
 
 struct Located {
     id: i64,
+    page: String,
     url: String,
     hash: String,
     path: Option<PathBuf>,
@@ -80,36 +87,68 @@ fn history() -> Result<Option<Connection>> {
     Ok(Some(db))
 }
 
+fn read_origin_row(row: &rusqlite::Row<'_>) -> Result<Origin> {
+    Ok(Origin {
+        id: row.get(0)?,
+        page: row.get(1)?,
+        url: row.get(2)?,
+        snapshot: Snapshot {
+            hash: row.get(3)?,
+            stamp: Stamp {
+                dev: row.get::<_, String>(4)?.parse()?,
+                ino: row.get::<_, String>(5)?.parse()?,
+                size: row.get(6)?,
+                mtime: row.get(7)?,
+                mtime_ns: row.get(8)?,
+                ctime: row.get(9)?,
+                ctime_ns: row.get(10)?,
+            },
+            directory: false,
+        },
+        path: row.get::<_, Option<Vec<u8>>>(11)?.map(from_bytes),
+    })
+}
+
 fn origins(db: &Connection, page: &str) -> Result<Vec<Origin>> {
     let canonical_page = download_origin::page_url(page);
     let mut query = db.prepare(
-        "SELECT o.rowid,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
+        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
          WHERE o.page=?1 OR o.page=?2 ORDER BY o.rowid DESC",
     )?;
     let mut rows = query.query(params![page, canonical_page])?;
     let mut origins = Vec::new();
     while let Some(row) = rows.next()? {
-        origins.push(Origin {
-            id: row.get(0)?,
-            url: row.get(1)?,
-            snapshot: Snapshot {
-                hash: row.get(2)?,
-                stamp: Stamp {
-                    dev: row.get::<_, String>(3)?.parse()?,
-                    ino: row.get::<_, String>(4)?.parse()?,
-                    size: row.get(5)?,
-                    mtime: row.get(6)?,
-                    mtime_ns: row.get(7)?,
-                    ctime: row.get(8)?,
-                    ctime_ns: row.get(9)?,
-                },
-                directory: false,
-            },
-            path: row.get::<_, Option<Vec<u8>>>(10)?.map(from_bytes),
-        });
+        origins.push(read_origin_row(row)?);
     }
     Ok(origins)
+}
+
+fn recent_origins(db: &Connection, limit: usize) -> Result<Vec<Origin>> {
+    let mut query = db.prepare(
+        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
+         FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
+         ORDER BY o.rowid DESC LIMIT ?1",
+    )?;
+    let mut rows = query.query([limit as i64])?;
+    let mut origins = Vec::new();
+    while let Some(row) = rows.next()? {
+        origins.push(read_origin_row(row)?);
+    }
+    Ok(origins)
+}
+
+fn origin_by_id(db: &Connection, id: i64) -> Result<Option<Origin>> {
+    let mut query = db.prepare(
+        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
+         FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
+         WHERE o.rowid=?1",
+    )?;
+    let mut rows = query.query([id])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(read_origin_row(row)?)),
+        None => Ok(None),
+    }
 }
 
 fn legacy_locations(
@@ -162,13 +201,12 @@ fn follow_transfers(
     }
 }
 
-fn locate(
+fn locate_origins(
     db: &Connection,
     history: Option<&Connection>,
-    page: &str,
+    mut origins: Vec<Origin>,
     candidates: &[Candidate],
 ) -> Result<Vec<Located>> {
-    let mut origins = origins(db, page)?;
     let hashes = origins
         .iter()
         .filter(|item| item.path.is_none())
@@ -222,6 +260,7 @@ fn locate(
             .is_some_and(|path| same_file(path, &snapshot));
         located.push(Located {
             id: origin.id,
+            page: download_origin::web_url(&origin.page),
             url: origin.url.clone(),
             hash: snapshot.hash,
             path: origin.path.clone(),
@@ -230,6 +269,74 @@ fn locate(
     }
 
     Ok(located)
+}
+
+fn locate(
+    db: &Connection,
+    history: Option<&Connection>,
+    page: &str,
+    candidates: &[Candidate],
+) -> Result<Vec<Located>> {
+    locate_origins(db, history, origins(db, page)?, candidates)
+}
+
+fn recent_available(
+    db: &Connection,
+    history: Option<&Connection>,
+    limit: usize,
+) -> Result<Vec<Located>> {
+    let located = locate_origins(db, history, recent_origins(db, 200)?, &[])?;
+    let mut seen_paths = HashSet::new();
+    let mut result = Vec::new();
+    for item in located {
+        if !item.available {
+            continue;
+        }
+        let Some(path) = item.path.as_ref() else {
+            continue;
+        };
+        if seen_paths.insert(path.clone()) {
+            result.push(item);
+            if result.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn to_entry(file: Located) -> Entry {
+    let name = file
+        .path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .or_else(|| {
+            QUrl::from(file.url.as_str())
+                .path()
+                .to_string()
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            crate::i18n::text(crate::i18n::configured_language(), "origin.fallback_name")
+        });
+    let folder = file
+        .path
+        .as_ref()
+        .and_then(|path| path.parent())
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Entry {
+        id: file.id,
+        name,
+        folder,
+        page: file.page,
+        available: file.available,
+    }
 }
 
 fn unique_entries(mut located: Vec<Located>) -> Vec<Located> {
@@ -251,72 +358,62 @@ fn unique_entries(mut located: Vec<Located>) -> Vec<Located> {
     located
 }
 
-fn validated(page: &str) -> Result<String> {
+fn require_enabled() -> Result<()> {
     let lang = crate::i18n::configured_language();
     ensure!(
         download_origin::enabled(),
         "{}",
         crate::i18n::text(lang, "err.origins_disabled")
     );
-    let page = download_origin::web_url(page);
-    ensure!(
-        !page.is_empty(),
-        "{}",
-        crate::i18n::text(lang, "err.page_unavailable")
-    );
-    Ok(page)
+    Ok(())
 }
 
 pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads> {
-    let page = validated(page)?;
+    require_enabled()?;
+    let db = download_origin::database()?;
     let history = history()?;
-    let located = unique_entries(locate(
-        &download_origin::database()?,
-        history.as_ref(),
-        &page,
-        candidates,
-    )?);
-    let mut legacy_urls = located
-        .iter()
-        .filter(|file| file.path.is_none())
-        .map(|file| file.url.clone())
-        .collect::<Vec<_>>();
-    legacy_urls.sort();
-    legacy_urls.dedup();
-    let files = located
+    let clean_page = download_origin::web_url(page);
+    let (files, legacy_urls) = if clean_page.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let located = unique_entries(locate(&db, history.as_ref(), &clean_page, candidates)?);
+        let mut legacy_urls = located
+            .iter()
+            .filter(|file| file.path.is_none())
+            .map(|file| file.url.clone())
+            .collect::<Vec<_>>();
+        legacy_urls.sort();
+        legacy_urls.dedup();
+        let files = located
+            .into_iter()
+            .filter(|file| file.available)
+            .map(to_entry)
+            .collect();
+        (files, legacy_urls)
+    };
+    let recent = recent_available(&db, history.as_ref(), 25)?
         .into_iter()
-        .map(|file| {
-            let name = file
-                .path
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .or_else(|| {
-                    QUrl::from(file.url.as_str())
-                        .path()
-                        .to_string()
-                        .rsplit('/')
-                        .next()
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| {
-                    crate::i18n::text(crate::i18n::configured_language(), "origin.fallback_name")
-                });
-            Entry {
-                id: file.id,
-                name,
-                available: file.available,
-            }
-        })
+        .map(to_entry)
         .collect();
-    Ok(PageDownloads { files, legacy_urls })
+    Ok(PageDownloads {
+        files,
+        recent,
+        legacy_urls,
+    })
 }
 
 pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
-    let page = validated(page)?;
+    require_enabled()?;
+    let db = download_origin::database()?;
     let history = history()?;
-    let located = locate(&download_origin::database()?, history.as_ref(), &page, &[])?;
+    let clean_page = download_origin::web_url(page);
+    let located = if let Some(origin) = origin_by_id(&db, id)? {
+        locate_origins(&db, history.as_ref(), vec![origin], &[])?
+    } else if !clean_page.is_empty() {
+        locate(&db, history.as_ref(), &clean_page, &[])?
+    } else {
+        Vec::new()
+    };
     let Some(path) = located
         .into_iter()
         .find(|file| file.id == id && file.available)
@@ -549,5 +646,65 @@ mod tests {
         let files = locate(&db, None, page, &[]).unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0].available);
+    }
+
+    #[test]
+    fn recent_downloads_track_moved_files_and_hide_deleted_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("Видео");
+        fs::create_dir(&videos).unwrap();
+        let original = temp.path().join("episode.mp4");
+        let moved = videos.join("episode.mp4");
+        let deleted = temp.path().join("gone.zip");
+        fs::write(&original, b"episode data").unwrap();
+        fs::write(&deleted, b"temp zip").unwrap();
+
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let episode_id = add(
+            &db,
+            &original,
+            "https://v14.vost.pw/tip/tv/4056.html",
+            "https://cdn.vost.pw/episode.mp4",
+            true,
+        );
+        let _deleted_id = add(&db, &deleted, PAGE, "https://cdn.test/gone.zip", true);
+
+        let before = Snapshot::read(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        let after = Snapshot::read(&moved).unwrap();
+        let history = Connection::open_in_memory().unwrap();
+        history
+            .execute(
+                "CREATE TABLE origin_transfers(id INTEGER PRIMARY KEY AUTOINCREMENT,source BLOB,destination BLOB,hash TEXT,before TEXT,after TEXT)",
+                [],
+            )
+            .unwrap();
+        history
+            .execute(
+                "INSERT INTO origin_transfers(source,destination,hash,before,after) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    bytes(&original),
+                    bytes(&moved),
+                    before.hash,
+                    serde_json::to_string(&before).unwrap(),
+                    serde_json::to_string(&after).unwrap()
+                ],
+            )
+            .unwrap();
+        fs::remove_file(&deleted).unwrap();
+
+        let recent = recent_available(&db, Some(&history), 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        let entry = to_entry(recent.into_iter().next().unwrap());
+        assert_eq!(entry.id, episode_id);
+        assert_eq!(entry.name, "episode.mp4");
+        assert_eq!(entry.folder, "Видео");
+        assert_eq!(entry.page, "https://v14.vost.pw/tip/tv/4056.html");
+
+        let by_id = origin_by_id(&db, episode_id).unwrap().unwrap();
+        let resolved = locate_origins(&db, Some(&history), vec![by_id], &[]).unwrap();
+        assert_eq!(resolved[0].path.as_deref(), Some(moved.as_path()));
+        assert!(resolved[0].available);
     }
 }

@@ -153,6 +153,31 @@ test("resolves blob and same-site downloads without attaching unrelated active t
     await unrelatedRun.handler({ id: 7, state: { current: "complete" } });
     assert.equal(sent[2].page, "");
     assert.equal(sent[2].file, "https://unrelated-cdn.example/random.bin");
+
+    const iframeTabs = [
+        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 600 },
+        {
+            url: "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html",
+            active: false,
+            lastAccessed: 500,
+        },
+    ];
+    const iframeRun = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/133337474.mp4",
+        url: "https://d2.vost.pw/133337474.mp4",
+        referrer: "https://v14.vost.pw/frame5.php?play=133337474",
+        fileSize: 149000000,
+    }, async (_, payload) => {
+        sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, iframeTabs);
+    await iframeRun.onCreated({ id: 7, incognito: false });
+    await iframeRun.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(
+        sent[3].page,
+        "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html"
+    );
 });
 
 test("ignores private downloads and reports an unavailable bridge", async () => {
@@ -200,11 +225,17 @@ const popup = readFileSync("browser-extension/popup.js", "utf8");
 function element() {
     return {
         children: [],
+        hidden: false,
+        textContent: "",
+        value: "",
         append(child) {
             child.replaceWith = replacement => {
                 this.children[this.children.indexOf(child)] = replacement;
             };
             this.children.push(child);
+        },
+        replaceChildren() {
+            this.children.length = 0;
         },
         addEventListener(name, listener) { this[name] = listener; },
         setAttribute() {},
@@ -212,10 +243,24 @@ function element() {
 }
 
 async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US") {
-    const elements = { summary: element(), message: element(), files: element() };
+    const elements = {
+        summary: element(),
+        filter: element(),
+        message: element(),
+        "page-section": element(),
+        "page-heading": element(),
+        files: element(),
+        "recent-section": element(),
+        "recent-heading": element(),
+        recent: element(),
+    };
+    const openedTabs = [];
     const api = {
         i18n: { getUILanguage: () => locale },
-        tabs: { query: async () => [{ url }] },
+        tabs: {
+            query: async () => [{ url }],
+            create: async opts => { openedTabs.push(opts.url); },
+        },
         runtime: { sendNativeMessage },
         downloads: { search: async () => downloads },
     };
@@ -226,15 +271,37 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
         createElement: element,
     };
     await runInNewContext(popup, { URL, TextEncoder, [globalName]: api, document });
-    return { ...elements, document };
+    return {
+        ...elements,
+        pageSection: elements["page-section"],
+        pageHeading: elements["page-heading"],
+        recentSection: elements["recent-section"],
+        recentHeading: elements["recent-heading"],
+        openedTabs,
+        document,
+    };
 }
 
-test("popup uses the exact page without fragment or tracking params in Firefox and Chromium (en and ru)", async () => {
+test("popup shows live page and recent moved downloads in Firefox and Chromium (en and ru)", async () => {
     const tabUrl = "https://site.test/version?build=2&utm_source=news#stable";
     const page = "https://site.test/version?build=2";
     const cases = [
-        { globalName: "browser", locale: "en-US", summary: "Already downloaded", show: "Show in Dolphin", missing: "File unavailable" },
-        { globalName: "chrome", locale: "ru-RU", summary: "Уже скачано", show: "Показать в Dolphin", missing: "Файл недоступен" },
+        {
+            globalName: "browser",
+            locale: "en-US",
+            title: "Downloads Triage",
+            pageHeading: "From this page",
+            recentHeading: "Recent downloads",
+            show: "In Dolphin",
+        },
+        {
+            globalName: "chrome",
+            locale: "ru-RU",
+            title: "Загрузки на разбор",
+            pageHeading: "С этой страницы",
+            recentHeading: "Недавние загрузки",
+            show: "В Dolphin",
+        },
     ];
     for (const item of cases) {
         const requests = [];
@@ -246,18 +313,38 @@ test("popup uses the exact page without fragment or tracking params in Firefox a
                 ok: true,
                 legacy_urls: [],
                 files: [
-                    { id: 1, name: "available.zip", available: true },
-                    { id: 2, name: "missing.zip", available: false },
+                    { id: 1, name: "available.zip", folder: "Archives", page, available: true },
+                    { id: 2, name: "deleted.zip", folder: "Archives", page, available: false },
+                ],
+                recent: [
+                    { id: 1, name: "available.zip", folder: "Archives", page, available: true },
+                    {
+                        id: 3,
+                        name: "episode.mp4",
+                        folder: "Видео",
+                        page: "https://v14.vost.pw/tip/tv/4056.html",
+                        available: true,
+                    },
                 ],
             };
         }, [], item.globalName, item.locale);
-        assert.equal(ui.summary.textContent, item.summary);
-        assert.equal(ui.files.children.length, 2);
-        const [first, second] = ui.files.children;
-        assert.equal(second.children[1].textContent, item.missing);
-        assert.equal(first.children[1].textContent, item.show);
-        await first.children[1].click();
-        assert.equal(first.children[1].textContent, item.missing);
+        assert.equal(ui.summary.textContent, item.title);
+        assert.equal(ui.pageHeading.textContent, item.pageHeading);
+        assert.equal(ui.recentHeading.textContent, item.recentHeading);
+        assert.equal(ui.files.children.length, 1);
+        assert.equal(ui.recent.children.length, 1);
+        const pageRow = ui.files.children[0];
+        const recentRow = ui.recent.children[0];
+        assert.equal(pageRow.children[0].children[0].textContent, "available.zip");
+        assert.equal(pageRow.children[0].children[1].textContent, "Archives");
+        assert.equal(pageRow.children[1].children[0].textContent, item.show);
+        assert.equal(recentRow.children[0].children[1].textContent, "Видео");
+        assert.equal(recentRow.children[1].children.length, 2);
+        recentRow.children[1].children[1].click();
+        assert.deepEqual(ui.openedTabs, ["https://v14.vost.pw/tip/tv/4056.html"]);
+        await pageRow.children[1].children[0].click();
+        assert.equal(ui.files.children.length, 0);
+        assert.equal(ui.pageSection.hidden, true);
         assert.deepEqual(requests, [
             { action: "list_downloads", page },
             { action: "show_download", page, id: 1 },
@@ -265,22 +352,57 @@ test("popup uses the exact page without fragment or tracking params in Firefox a
     }
 });
 
+test("popup lists recent moved downloads even from about:newtab", async () => {
+    const requests = [];
+    const ui = await openPopup("about:newtab", async (_, request) => {
+        requests.push({ ...request });
+        if (request.action === "show_download") return { ok: true, available: true };
+        return {
+            ok: true,
+            legacy_urls: [],
+            files: [],
+            recent: [
+                {
+                    id: 9,
+                    name: "133337474.mp4",
+                    folder: "Видео",
+                    page: "https://v14.vost.pw/tip/tv/4056.html",
+                    available: true,
+                },
+            ],
+        };
+    }, [], "browser", "ru-RU");
+    assert.equal(ui.pageSection.hidden, true);
+    assert.equal(ui.recentSection.hidden, false);
+    assert.equal(ui.recent.children.length, 1);
+    await ui.recent.children[0].children[1].children[0].click();
+    assert.deepEqual(requests, [
+        { action: "list_downloads", page: "" },
+        { action: "show_download", page: "", id: 9 },
+    ]);
+});
+
 test("popup uses browser history for legacy paths and separates host failures", async () => {
     const page = "https://site.test/legacy";
     const direct = "https://files.test/file.zip";
     const ui = await openPopup(page, async (_, request) => {
-        if (!request.candidates) return { ok: true, files: [], legacy_urls: [direct] };
+        if (!request.candidates) return { ok: true, files: [], recent: [], legacy_urls: [direct] };
         assert.deepEqual(JSON.parse(JSON.stringify(request.candidates)), [
             { path: "/mnt/old/file.zip", url: direct },
         ]);
-        return { ok: true, files: [{ id: 7, name: "file.zip", available: true }], legacy_urls: [] };
+        return {
+            ok: true,
+            files: [{ id: 7, name: "file.zip", folder: "old", page, available: true }],
+            recent: [],
+            legacy_urls: [],
+        };
     }, [
         { filename: "/mnt/old/file.zip", url: direct },
         { filename: "/mnt/private/file.zip", url: direct, incognito: true },
         { filename: "/mnt/unrelated/file.zip", url: "https://other.test/file.zip" },
     ]);
-    assert.equal(ui.summary.textContent, "Already downloaded");
-    assert.equal(ui.files.children[0].children[0].textContent, "file.zip");
+    assert.equal(ui.summary.textContent, "Downloads Triage");
+    assert.equal(ui.files.children[0].children[0].children[0].textContent, "file.zip");
 
     const failed = await openPopup(page, async () => { throw new Error("host missing"); });
     assert.equal(failed.summary.textContent, "Could not reach Downloads Triage");

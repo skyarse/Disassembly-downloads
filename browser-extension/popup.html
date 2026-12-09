@@ -8,7 +8,15 @@
 </head>
 <body>
     <h1 id="summary" aria-live="polite">Checking downloads…</h1>
+    <input id="filter" type="search" autocomplete="off" hidden>
     <p id="message" role="status" hidden></p>
-    <ul id="files" hidden></ul>
+    <section id="page-section" hidden>
+        <h2 id="page-heading"></h2>
+        <ul id="files"></ul>
+    </section>
+    <section id="recent-section" hidden>
+        <h2 id="recent-heading"></h2>
+        <ul id="recent"></ul>
+    </section>
 </body>
 </html>

@@ -1,8 +1,14 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
 const summary = document.getElementById("summary");
+const filterInput = document.getElementById("filter");
 const message = document.getElementById("message");
+const pageSection = document.getElementById("page-section");
+const pageHeading = document.getElementById("page-heading");
 const list = document.getElementById("files");
+const recentSection = document.getElementById("recent-section");
+const recentHeading = document.getElementById("recent-heading");
+const recentList = document.getElementById("recent");
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
 const messages = {
     en: {
@@ -14,12 +20,14 @@ const messages = {
         connectTitle: "Could not reach Downloads Triage",
         browserPrefix: "Browser: ",
         listTitle: "Could not load downloads",
-        unavailable: "File unavailable",
-        downloaded: "Already downloaded",
-        none: "No recorded downloads from this page yet",
-        showInDolphin: "Show in Dolphin",
+        fromThisPage: "From this page",
+        recentDownloads: "Recent downloads",
+        none: "No recorded downloads yet",
+        noMatches: "No matching downloads",
+        filterPlaceholder: "Filter by file or folder…",
+        showInDolphin: "In Dolphin",
         showInDolphinLabel: "Show in Dolphin: ",
-        openWebPage: "Open a web page",
+        openSource: "Open source page",
     },
     ru: {
         title: "Загрузки на разбор",
@@ -30,13 +38,22 @@ const messages = {
         connectTitle: "Не удалось связаться с «Загрузками на разбор»",
         browserPrefix: "Браузер: ",
         listTitle: "Не удалось получить список загрузок",
-        unavailable: "Файл недоступен",
-        downloaded: "Уже скачано",
-        none: "С этой страницы загрузок пока нет",
-        showInDolphin: "Показать в Dolphin",
+        fromThisPage: "С этой страницы",
+        recentDownloads: "Недавние загрузки",
+        none: "Сохранённых загрузок пока нет",
+        noMatches: "Ничего не найдено",
+        filterPlaceholder: "Поиск по файлу или папке…",
+        showInDolphin: "В Dolphin",
         showInDolphinLabel: "Показать в Dolphin: ",
-        openWebPage: "Откройте веб-страницу",
+        openSource: "Открыть страницу загрузки",
     },
+};
+
+const state = {
+    page: "",
+    pageFiles: [],
+    recentFiles: [],
+    query: "",
 };
 
 function currentLanguage() {
@@ -106,52 +123,133 @@ function describeError(error, title) {
     }
 }
 
-function markUnavailable(button) {
-    const label = document.createElement("span");
-    label.className = "unavailable";
-    label.textContent = t("unavailable");
-    button.replaceWith(label);
+function clearList(container) {
+    if (typeof container.replaceChildren === "function") {
+        container.replaceChildren();
+    } else if (Array.isArray(container.children)) {
+        container.children.length = 0;
+    }
 }
 
-function render(page, files) {
-    summary.textContent = files.length ? t("downloaded") : t("none");
-    list.hidden = !files.length;
-    for (const file of files) {
-        const row = document.createElement("li");
-        const name = document.createElement("span");
-        name.className = "file-name";
-        name.textContent = file.name;
-        row.append(name);
+function matchesQuery(file, needle) {
+    if (!needle) return true;
+    const name = (file.name || "").toLowerCase();
+    const folder = (file.folder || "").toLowerCase();
+    return name.includes(needle) || folder.includes(needle);
+}
 
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = t("showInDolphin");
-        button.setAttribute("aria-label", t("showInDolphinLabel") + file.name);
-        row.append(button);
-        if (!file.available) {
-            markUnavailable(button);
-        } else {
-            button.addEventListener("click", async () => {
-                button.disabled = true;
-                showMessage();
-                try {
-                    const result = await request({ action: "show_download", page, id: file.id });
-                    if (!result.available) markUnavailable(button);
-                } catch (error) {
-                    describeError(error, false);
-                } finally {
-                    button.disabled = false;
-                }
+function removeFileById(id) {
+    state.pageFiles = state.pageFiles.filter(item => item.id !== id);
+    state.recentFiles = state.recentFiles.filter(item => item.id !== id);
+    renderState();
+}
+
+function createRow(file, showSourceButton) {
+    const row = document.createElement("li");
+    const meta = document.createElement("div");
+    meta.className = "file-meta";
+
+    const name = document.createElement("span");
+    name.className = "file-name";
+    name.textContent = file.name;
+    meta.append(name);
+
+    if (file.folder) {
+        const folder = document.createElement("span");
+        folder.className = "file-folder";
+        folder.textContent = file.folder;
+        meta.append(folder);
+    }
+    row.append(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = t("showInDolphin");
+    button.setAttribute("aria-label", t("showInDolphinLabel") + file.name);
+    button.addEventListener("click", async () => {
+        button.disabled = true;
+        showMessage();
+        try {
+            const result = await request({
+                action: "show_download",
+                page: state.page,
+                id: file.id,
             });
+            if (!result.available) {
+                removeFileById(file.id);
+                return;
+            }
+        } catch (error) {
+            describeError(error, false);
+        } finally {
+            button.disabled = false;
         }
-        list.append(row);
+    });
+    actions.append(button);
+
+    const sourceUrl = showSourceButton ? webAddress(file.page, true) : "";
+    if (sourceUrl && sourceUrl !== state.page && api.tabs?.create) {
+        const sourceBtn = document.createElement("button");
+        sourceBtn.type = "button";
+        sourceBtn.className = "source-btn";
+        sourceBtn.textContent = "↗";
+        sourceBtn.title = t("openSource");
+        sourceBtn.setAttribute("aria-label", t("openSource") + ": " + file.name);
+        sourceBtn.addEventListener("click", () => {
+            api.tabs.create({ url: sourceUrl });
+        });
+        actions.append(sourceBtn);
+    }
+
+    row.append(actions);
+    return row;
+}
+
+function renderState() {
+    clearList(list);
+    clearList(recentList);
+
+    const pageIds = new Set(state.pageFiles.map(file => file.id));
+    const uniqueRecent = state.recentFiles.filter(file => !pageIds.has(file.id));
+    const totalCount = state.pageFiles.length + uniqueRecent.length;
+
+    if (filterInput) {
+        filterInput.hidden = totalCount < 5;
+        filterInput.placeholder = t("filterPlaceholder");
+    }
+
+    const needle = state.query.trim().toLowerCase();
+    const visiblePage = state.pageFiles.filter(file => matchesQuery(file, needle));
+    const visibleRecent = uniqueRecent.filter(file => matchesQuery(file, needle));
+
+    for (const file of visiblePage) {
+        list.append(createRow(file, false));
+    }
+    for (const file of visibleRecent) {
+        recentList.append(createRow(file, true));
+    }
+
+    pageHeading.textContent = t("fromThisPage");
+    recentHeading.textContent = t("recentDownloads");
+    pageSection.hidden = !visiblePage.length;
+    recentSection.hidden = !visibleRecent.length;
+
+    if (totalCount === 0) {
+        summary.textContent = t("none");
+    } else if (!visiblePage.length && !visibleRecent.length) {
+        summary.textContent = t("noMatches");
+    } else {
+        summary.textContent = t("title");
     }
 }
 
 async function load(page) {
     const query = { action: "list_downloads", page };
     let result = await request(query);
-    if (result.legacy_urls.length) {
+    if (page && result.legacy_urls?.length) {
         const wanted = new Set(result.legacy_urls);
         const downloads = await api.downloads.search({ state: "complete" });
         const candidates = [];
@@ -180,20 +278,25 @@ async function load(page) {
         }
         if (batch.length) result = await request({ ...query, candidates: batch });
     }
-    render(page, result.files);
+    state.page = page;
+    state.pageFiles = (result.files || []).filter(file => file.available !== false);
+    state.recentFiles = (result.recent || []).filter(file => file.available !== false);
+    renderState();
 }
 
 async function start() {
     if (document.documentElement) document.documentElement.lang = currentLanguage();
     if (typeof document.title === "string") document.title = t("title");
     summary.textContent = t("checking");
+    if (filterInput) {
+        filterInput.addEventListener("input", () => {
+            state.query = filterInput.value || "";
+            renderState();
+        });
+    }
     try {
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         const page = webAddress(tab?.url, true);
-        if (!page) {
-            summary.textContent = t("openWebPage");
-            return;
-        }
         await load(page);
     } catch (error) {
         describeError(error, true);

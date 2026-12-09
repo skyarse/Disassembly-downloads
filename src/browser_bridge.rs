@@ -30,11 +30,13 @@ struct DownloadMessage {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Query {
     ListDownloads {
+        #[serde(default)]
         page: String,
         #[serde(default)]
         candidates: Vec<reverse_download::Candidate>,
     },
     ShowDownload {
+        #[serde(default)]
         page: String,
         id: i64,
     },
