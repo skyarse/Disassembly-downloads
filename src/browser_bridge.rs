@@ -24,6 +24,8 @@ struct DownloadMessage {
     page: String,
     file: String,
     size: Option<u64>,
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +40,9 @@ enum Query {
     ShowDownload {
         #[serde(default)]
         page: String,
+        id: i64,
+    },
+    ForgetDownload {
         id: i64,
     },
 }
@@ -227,6 +232,10 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
         refresh_file(&directory.join("background.js"), background, 0o600)?;
         for (name, content) in [
             (
+                "animevost.js",
+                include_bytes!("../browser-extension/animevost.js").as_slice(),
+            ),
+            (
                 "popup.html",
                 include_bytes!("../browser-extension/popup.html").as_slice(),
             ),
@@ -245,6 +254,26 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
             (
                 "_locales/ru/messages.json",
                 include_bytes!("../browser-extension/_locales/ru/messages.json").as_slice(),
+            ),
+            (
+                "icons/icon.svg",
+                include_bytes!("../browser-extension/icons/icon.svg").as_slice(),
+            ),
+            (
+                "icons/icon-16.png",
+                include_bytes!("../browser-extension/icons/icon-16.png").as_slice(),
+            ),
+            (
+                "icons/icon-32.png",
+                include_bytes!("../browser-extension/icons/icon-32.png").as_slice(),
+            ),
+            (
+                "icons/icon-48.png",
+                include_bytes!("../browser-extension/icons/icon-48.png").as_slice(),
+            ),
+            (
+                "icons/icon-128.png",
+                include_bytes!("../browser-extension/icons/icon-128.png").as_slice(),
             ),
         ] {
             refresh_file(&directory.join(name), content, 0o600)?;
@@ -330,6 +359,7 @@ fn handle(request: Request) -> Result<Value> {
                 &download.page,
                 &download.file,
                 download.size,
+                &download.title,
             )?;
             Ok(json!({"ok": true}))
         }
@@ -340,6 +370,10 @@ fn handle(request: Request) -> Result<Value> {
         }
         Request::Query(Query::ShowDownload { page, id }) => {
             Ok(json!({"ok": true, "available": reverse_download::show(&page, id)?}))
+        }
+        Request::Query(Query::ForgetDownload { id }) => {
+            reverse_download::forget(id)?;
+            Ok(json!({"ok": true}))
         }
     }
 }

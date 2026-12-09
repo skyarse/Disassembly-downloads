@@ -114,7 +114,9 @@ fn origins(db: &Connection, page: &str) -> Result<Vec<Origin>> {
     let mut query = db.prepare(
         "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
-         WHERE o.page=?1 OR o.page=?2 ORDER BY o.rowid DESC",
+         WHERE (o.page=?1 OR o.page=?2)
+           AND NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
+         ORDER BY o.rowid DESC",
     )?;
     let mut rows = query.query(params![page, canonical_page])?;
     let mut origins = Vec::new();
@@ -128,6 +130,7 @@ fn recent_origins(db: &Connection, limit: usize) -> Result<Vec<Origin>> {
     let mut query = db.prepare(
         "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
+         WHERE NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
          ORDER BY o.rowid DESC LIMIT ?1",
     )?;
     let mut rows = query.query([limit as i64])?;
@@ -400,6 +403,21 @@ pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads
         recent,
         legacy_urls,
     })
+}
+
+fn forget_in(db: &Connection, id: i64) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO download_hidden(origin)
+         SELECT rowid FROM download_origins
+         WHERE rowid=?1 OR (size, hash) IN (SELECT size, hash FROM download_origins WHERE rowid=?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn forget(id: i64) -> Result<()> {
+    require_enabled()?;
+    forget_in(&download_origin::database()?, id)
 }
 
 pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
@@ -706,5 +724,10 @@ mod tests {
         let resolved = locate_origins(&db, Some(&history), vec![by_id], &[]).unwrap();
         assert_eq!(resolved[0].path.as_deref(), Some(moved.as_path()));
         assert!(resolved[0].available);
+
+        forget_in(&db, episode_id).unwrap();
+        assert!(recent_available(&db, Some(&history), 10)
+            .unwrap()
+            .is_empty());
     }
 }

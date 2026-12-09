@@ -4,7 +4,7 @@ const COMPOUND_EXTENSIONS: &[&str] = &[
     "tar.gz", "tar.xz", "tar.zst", "tar.bz2", "tar.lz", "tar.lz4", "tar.br",
 ];
 
-fn split_compound_extension<'a>(
+pub(super) fn split_compound_extension<'a>(
     name: &'a str,
     extra_extensions: &[&str],
 ) -> Option<(&'a str, &'a str)> {
@@ -30,6 +30,7 @@ fn numbered_name(
     primary: Option<&Path>,
     number: usize,
     extra_extensions: &[&str],
+    is_dir: bool,
 ) -> OsString {
     let filename = source.file_name().unwrap();
     if number == 1 {
@@ -44,7 +45,7 @@ fn numbered_name(
             .map_or(name.len(), |(index, _)| index);
         return format!("{} ({number}){}", &name[..index], &name[index..]).into();
     }
-    if source.is_dir() {
+    if is_dir {
         let mut name = filename.to_os_string();
         name.push(format!(" ({number})"));
         return name;
@@ -62,6 +63,27 @@ fn numbered_name(
         name.push(extension);
     }
     name
+}
+
+fn companion_renamed_path(
+    source: &Path,
+    original_primary: &Path,
+    renamed_primary: &Path,
+) -> PathBuf {
+    let orig_stem = original_primary
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let new_stem = renamed_primary
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let name = source.file_name().unwrap().to_string_lossy();
+    let index = name
+        .char_indices()
+        .nth(orig_stem.chars().count())
+        .map_or(name.len(), |(index, _)| index);
+    PathBuf::from(format!("{new_stem}{}", &name[index..]))
 }
 
 impl Engine {
@@ -106,19 +128,51 @@ impl Engine {
                     .map(|path| (path.as_path(), &self.snapshots[path])),
             )
             .collect::<Vec<_>>();
-        let primary = (!pending.companions.is_empty()).then_some(pending.path.as_path());
         let rule_extensions = self
             .config
             .rules
             .iter()
             .flat_map(|rule| rule.condition.extensions.iter().map(String::as_str))
             .collect::<Vec<_>>();
+        let renamed_primary = (self.config.rename_numeric_from_page
+            && !bundle
+            && !snapshot.directory)
+            .then(|| {
+                let db = download_origin::open_readonly(&self.state_directory)?;
+                let title = download_origin::title_for_file(&db, &pending.path, &snapshot.stamp)?;
+                download_origin::numeric_renamed_filename(&pending.path, &title, &rule_extensions)
+            })
+            .flatten()
+            .map(PathBuf::from);
+        let named_sources = sources
+            .iter()
+            .enumerate()
+            .map(|(index, (source, _))| {
+                if let Some(renamed) = renamed_primary.as_deref() {
+                    if index == 0 {
+                        renamed.to_path_buf()
+                    } else {
+                        companion_renamed_path(source, &pending.path, renamed)
+                    }
+                } else {
+                    source.to_path_buf()
+                }
+            })
+            .collect::<Vec<_>>();
+        let primary = (!pending.companions.is_empty()).then_some(named_sources[0].as_path());
         let targets = (1..=10000)
             .find_map(|number| {
-                let targets = sources
+                let targets = named_sources
                     .iter()
-                    .map(|(source, _)| {
-                        directory.join(numbered_name(source, primary, number, &rule_extensions))
+                    .zip(&sources)
+                    .map(|(named, (_, snap))| {
+                        directory.join(numbered_name(
+                            named,
+                            primary,
+                            number,
+                            &rule_extensions,
+                            snap.directory,
+                        ))
                     })
                     .collect::<Vec<_>>();
                 (targets.iter().collect::<HashSet<_>>().len() == targets.len()
@@ -611,4 +665,119 @@ impl Engine {
         result.sort();
         Ok((result, skipped))
     }
+
+    pub(super) fn trash_items(&mut self, ids: &[String]) -> Result<usize> {
+        let mut paths = Vec::new();
+        for id in ids {
+            let item = self.pending.get(id).context("Предпросмотр устарел")?;
+            let _ = self.registered_root(&item.path)?;
+            if let Some(snapshot) = item.snapshot.as_ref() {
+                snapshot.verify(&item.path)?;
+            } else {
+                ensure!(present(&item.path), "Файл больше не найден");
+            }
+            paths.push(item.path.clone());
+            for companion in &item.companions {
+                if present(companion) {
+                    paths.push(companion.clone());
+                }
+            }
+        }
+        let mut trashed = 0;
+        for path in paths {
+            move_to_trash(&path)?;
+            self.directories.remove(&path);
+            let _ = self
+                .db
+                .execute("DELETE FROM deferred WHERE path=?1", [bytes(&path)]);
+            let _ = self
+                .db
+                .execute("DELETE FROM manual_only WHERE path=?1", [bytes(&path)]);
+            trashed += 1;
+        }
+        Ok(trashed)
+    }
+}
+
+fn xdg_trash_fallback(path: &Path) -> Result<()> {
+    let data = dirs::data_local_dir().context("Не найдена папка данных")?;
+    let files_dir = data.join("Trash/files");
+    let info_dir = data.join("Trash/info");
+    fs::create_dir_all(&files_dir)?;
+    fs::create_dir_all(&info_dir)?;
+    let name = path
+        .file_name()
+        .context("Недопустимое имя файла")?
+        .to_string_lossy();
+    let encoded_path: String = path
+        .as_os_str()
+        .as_bytes()
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                (byte as char).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect();
+    let info_body =
+        format!("[Trash Info]\nPath={encoded_path}\nDeletionDate=1970-01-01T00:00:00\n");
+    for index in 1..=10000usize {
+        let candidate_name = if index == 1 {
+            name.to_string()
+        } else {
+            format!("{name}.{index}")
+        };
+        let info_path = info_dir.join(format!("{candidate_name}.trashinfo"));
+        let target_path = files_dir.join(&candidate_name);
+        if present(&target_path) {
+            continue;
+        }
+        let Ok(mut info) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&info_path)
+        else {
+            continue;
+        };
+        if info.write_all(info_body.as_bytes()).is_err() || info.sync_all().is_err() {
+            let _ = fs::remove_file(&info_path);
+            continue;
+        }
+        if fs::rename(path, &target_path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&info_path);
+        bail!("Не удалось переместить файл в корзину");
+    }
+    bail!("Не удалось выбрать имя в корзине")
+}
+
+fn move_to_trash(path: &Path) -> Result<()> {
+    if host_command("gio")
+        .args(["trash", "--"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return Ok(());
+    }
+    if host_command("kioclient")
+        .args(["move", "--"])
+        .arg(path)
+        .arg("trash:/")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return Ok(());
+    }
+    xdg_trash_fallback(path)
 }

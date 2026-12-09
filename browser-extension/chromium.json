@@ -2,12 +2,40 @@
   "manifest_version": 3,
   "default_locale": "en",
   "name": "__MSG_extName__",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "__MSG_extDescription__",
   "minimum_chrome_version": "99",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": ["downloads", "nativeMessaging", "storage", "tabs"],
+  "host_permissions": [
+    "https://*.animevost.org/*",
+    "https://*.vost.pw/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.animevost.org/*",
+        "https://*.vost.pw/*"
+      ],
+      "js": ["animevost.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "background": {"service_worker": "background.js"},
-  "action": {"default_title": "__MSG_extName__", "default_popup": "popup.html"},
+  "action": {
+    "default_title": "__MSG_extName__",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  },
   "incognito": "not_allowed",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApXnkzS7fDU3KhsB+inFzkWNuiflL7zdUSPWwvwJDSD0AZHsLmkt6wtf7l0PJKeqUv8wScoTzOx4mz8uIk0oXEGLYJNVBBTpC4qOMOEFX/tvPNmwoNKZbXRwHSiJej8aJB/MUB4QRNakx+GZDNgzx0BxZR+nHNJ+Qe+3y6gAL+PXUR67OtE/gXkb/76Y+crJBaVsMyUlTn2GE641sUy6f1psgutENrCBHnucLazoVqnbT1jYQKWQM37m++O4gmJAL4+MTFcsKkavJSCFgtK8nCIwrmzATBBWyEY3Hj7AYzqchxBjqhf9u8zgaUHrGhZrZwRitrSkPdFHg9wQDCH9VdwIDAQAB"
 }

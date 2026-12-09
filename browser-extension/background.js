@@ -1,7 +1,9 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
 const memoryPending = new Map();
+const memoryPageMeta = new Map();
 const pendingPrefix = "pending:";
+const metaPrefix = "meta:";
 const maxStoredTabs = 100;
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
 const multiPartSuffixes = new Set([
@@ -186,6 +188,7 @@ async function snapshotTabs() {
             if (!url) continue;
             const entry = {
                 url,
+                title: typeof tab.title === "string" ? tab.title.trim().slice(0, 256) : "",
                 active: Boolean(tab.active),
                 lastAccessed: Number.isFinite(tab.lastAccessed) ? tab.lastAccessed : 0,
             };
@@ -257,9 +260,62 @@ async function dropPending(id) {
     }
 }
 
+async function storePageMeta(pageUrl, title, episode) {
+    const cleanUrl = webAddress(pageUrl, true);
+    if (!cleanUrl) return;
+    const entry = {
+        title: typeof title === "string" ? title.trim().slice(0, 200) : "",
+        episode: typeof episode === "string" ? episode.trim().slice(0, 64) : "",
+    };
+    if (!entry.title && !entry.episode) return;
+    if (memoryPageMeta.size >= 200) {
+        const oldest = memoryPageMeta.keys().next().value;
+        if (oldest !== undefined) memoryPageMeta.delete(oldest);
+    }
+    memoryPageMeta.set(cleanUrl, entry);
+    if (api.storage?.session?.set) {
+        try {
+            await api.storage.session.set({ [metaPrefix + cleanUrl]: entry });
+        } catch {}
+    }
+}
+
+async function readPageMeta(pageUrl) {
+    if (!pageUrl) return null;
+    const cached = memoryPageMeta.get(pageUrl);
+    if (cached) return cached;
+    if (api.storage?.session?.get) {
+        try {
+            const key = metaPrefix + pageUrl;
+            const data = await api.storage.session.get(key);
+            if (data?.[key]) return data[key];
+        } catch {}
+    }
+    return null;
+}
+
+async function resolveTitle(page, tabs) {
+    if (!page) return "";
+    const meta = await readPageMeta(page);
+    if (meta?.title && meta?.episode) {
+        return `${meta.title} — ${meta.episode}`;
+    }
+    if (meta?.title) return meta.title;
+    const matchedTab = tabs.find(tab => tab.url === page && tab.title);
+    return matchedTab ? matchedTab.title : "";
+}
+
 async function status(error = "") {
     await api.action.setBadgeText({ text: error ? "!" : "" });
     await api.action.setTitle({ title: error || t("title") });
+}
+
+if (api.runtime?.onMessage?.addListener) {
+    api.runtime.onMessage.addListener((message, sender) => {
+        if (message?.type !== "page_meta" || sender?.tab?.incognito) return;
+        const pageUrl = message.url || sender?.tab?.url || "";
+        storePageMeta(pageUrl, message.title, message.episode);
+    });
 }
 
 if (api.downloads.onCreated) {
@@ -287,14 +343,17 @@ api.downloads.onChanged.addListener(async delta => {
         const resolved = resolvePage(item, file, tabs);
         const page = resolved === file ? "" : resolved;
         if (page || file) {
-            const response = await api.runtime.sendNativeMessage(host, {
+            const title = await resolveTitle(page, tabs);
+            const payload = {
                 path: item.filename,
                 page,
                 file,
                 size: Number.isSafeInteger(item.fileSize) && item.fileSize >= 0
                     ? item.fileSize
                     : null,
-            });
+            };
+            if (title) payload.title = title;
+            const response = await api.runtime.sendNativeMessage(host, payload);
             if (!response?.ok) {
                 await status(response?.message || t("notSaved"));
                 return;

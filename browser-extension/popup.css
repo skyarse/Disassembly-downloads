@@ -87,6 +87,11 @@ button {
     cursor: pointer;
 }
 
-.source-btn {
+.source-btn,
+.forget-btn {
     padding: 5px 7px;
+}
+
+.forget-btn {
+    color: GrayText;
 }

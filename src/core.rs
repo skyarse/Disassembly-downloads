@@ -164,6 +164,8 @@ pub struct Config {
     pub language: String,
     #[serde(default)]
     pub autostart: bool,
+    #[serde(default = "default_rename_numeric")]
+    pub rename_numeric_from_page: bool,
     #[serde(default = "legacy_setup_complete")]
     pub setup_complete: bool,
 }
@@ -171,6 +173,9 @@ fn manual_mode() -> String {
     "manual".into()
 }
 fn default_root_automatic() -> bool {
+    true
+}
+fn default_rename_numeric() -> bool {
     true
 }
 fn system_theme() -> String {
@@ -196,6 +201,7 @@ impl Config {
             theme: system_theme(),
             language,
             autostart: false,
+            rename_numeric_from_page: true,
             setup_complete: false,
             root_automatic: true,
             sources: Vec::new(),
@@ -2022,6 +2028,21 @@ impl Engine {
                 }
                 self.scan_at(Instant::now())?;
             }
+            "trash" => {
+                let ids = if let Some(list) = request["ids"].as_array() {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![request["id"].as_str().context("Нет ID")?.to_owned()]
+                };
+                ensure!(!ids.is_empty(), "Не выбраны файлы");
+                let trashed = self.trash_items(&ids)?;
+                self.scan_at(Instant::now())?;
+                self.message =
+                    crate::i18n::format(lang, "notice.trashed", &[("count", trashed.to_string())]);
+            }
             "show_deferred" => {
                 self.db.execute("DELETE FROM deferred", [])?;
                 self.scan_at(Instant::now())?;
@@ -3075,5 +3096,55 @@ mod tests {
         let restarted = Engine::open(&config, &state).unwrap();
         assert_eq!(restarted.config.language, "ru");
         assert!(restarted.first_run);
+    }
+    #[test]
+    fn numeric_download_renames_on_move_using_saved_page_title() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join("_133337474.mp4");
+        fs::write(&file, b"video bytes").unwrap();
+        let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let snapshot = Snapshot::read(&file).unwrap();
+        let s = snapshot.stamp;
+        db.execute(
+            "INSERT INTO download_origins VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                s.dev.to_string(),
+                s.ino.to_string(),
+                s.size,
+                s.mtime,
+                s.mtime_ns,
+                s.ctime,
+                s.ctime_ns,
+                snapshot.hash,
+                "https://v14.vost.pw/tip/tv/4056.html",
+                "https://d2.vost.pw/133337474.mp4"
+            ],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO download_titles VALUES(?1,?2)",
+            params![id, "О моём перерождении в меч 2 — 6 серия"],
+        )
+        .unwrap();
+        drop(db);
+
+        let token = ready(&mut engine);
+        let plan = command(
+            &mut engine,
+            json!({"op": "plan_move", "items": [{"id": token, "folder": "Картинки"}]}),
+        );
+        assert_eq!(plan["error"], "");
+        let expected = root.join("Картинки/О моём перерождении в меч 2 — 6 серия.mp4");
+        assert_eq!(plan["plan"]["entries"][0]["destination"], json!(expected));
+        let applied = command(
+            &mut engine,
+            json!({"op": "apply_move", "id": plan["plan"]["id"]}),
+        );
+        assert_eq!(applied["error"], "");
+        assert!(expected.is_file());
+        assert!(!file.exists());
     }
 }
