@@ -284,7 +284,11 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         let lang = crate::i18n::resolve_language(&self.language);
-        ensure!(self.version == 1, "{}", crate::i18n::text(lang, "err.unsupported_version"));
+        ensure!(
+            self.version == 1,
+            "{}",
+            crate::i18n::text(lang, "err.unsupported_version")
+        );
         ensure!(
             ["manual", "automatic", "paused"].contains(&self.mode.as_str()),
             "{}",
@@ -1734,7 +1738,11 @@ impl Engine {
             }
             "set_mode" => {
                 let result = (|| -> Result<()> {
-                    ensure!(!self.first_run, "{}", crate::i18n::text(lang, "err.setup_first"));
+                    ensure!(
+                        !self.first_run,
+                        "{}",
+                        crate::i18n::text(lang, "err.setup_first")
+                    );
                     let mut config = self.config.clone();
                     config.mode = request["mode"].as_str().context("Missing mode")?.into();
                     self.persist(config)?;
@@ -1755,7 +1763,11 @@ impl Engine {
                 }
             }
             "set_autostart" => {
-                ensure!(!self.first_run, "{}", crate::i18n::text(lang, "err.save_folder_first"));
+                ensure!(
+                    !self.first_run,
+                    "{}",
+                    crate::i18n::text(lang, "err.save_folder_first")
+                );
                 let enabled = request["enabled"]
                     .as_bool()
                     .context("Missing autostart flag")?;
@@ -1943,11 +1955,8 @@ impl Engine {
                 if !failures.is_empty() {
                     bail!("Перемещено: {moved}. {}", failures.join("; "));
                 }
-                self.message = crate::i18n::format(
-                    lang,
-                    "notice.moved",
-                    &[("count", moved.to_string())],
-                );
+                self.message =
+                    crate::i18n::format(lang, "notice.moved", &[("count", moved.to_string())]);
             }
             "undo" | "undo_batch" => {
                 let id = request["id"].as_i64().context("Нет операции")?;

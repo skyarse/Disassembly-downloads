@@ -225,7 +225,11 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
 
 pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> Result<()> {
     let lang = crate::i18n::configured_language();
-    ensure!(enabled(), "{}", crate::i18n::text(lang, "err.origins_disabled"));
+    ensure!(
+        enabled(),
+        "{}",
+        crate::i18n::text(lang, "err.origins_disabled")
+    );
     ensure!(
         path.is_absolute(),
         "{}",
@@ -252,7 +256,11 @@ pub(crate) fn record(path: &Path, page: &str, file: &str, size: Option<u64>) -> 
         "{}",
         crate::i18n::text(lang, "err.origin_changed_while_saving")
     );
-    ensure!(enabled(), "{}", crate::i18n::text(lang, "err.origins_disabled"));
+    ensure!(
+        enabled(),
+        "{}",
+        crate::i18n::text(lang, "err.origins_disabled")
+    );
     let mut db = database()?;
     let transaction = db.transaction()?;
     let origin = save(&transaction, &snapshot, &links)?;
@@ -279,7 +287,11 @@ pub(super) fn carry_in(state_directory: &Path, source: &Snapshot, target: &Snaps
 fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
     let lang = crate::i18n::configured_language();
     let metadata = fs::symlink_metadata(path)?;
-    ensure!(metadata.is_file(), "{}", crate::i18n::text(lang, "err.origin_regular_only"));
+    ensure!(
+        metadata.is_file(),
+        "{}",
+        crate::i18n::text(lang, "err.origin_regular_only")
+    );
     let stamp = Stamp::of(&metadata);
     let mut known = matching_current_stamp(db, &stamp)?;
     if known.is_empty()

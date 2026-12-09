@@ -61,10 +61,7 @@ pub fn text(language: &str, key: &str) -> String {
             }
         }
     }
-    en_map()
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| key.to_owned())
+    en_map().get(key).cloned().unwrap_or_else(|| key.to_owned())
 }
 
 pub fn format(language: &str, key: &str, args: &[(&str, String)]) -> String {

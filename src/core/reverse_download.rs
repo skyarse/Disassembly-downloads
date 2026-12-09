@@ -253,9 +253,17 @@ fn unique_entries(mut located: Vec<Located>) -> Vec<Located> {
 
 fn validated(page: &str) -> Result<String> {
     let lang = crate::i18n::configured_language();
-    ensure!(download_origin::enabled(), "{}", crate::i18n::text(lang, "err.origins_disabled"));
+    ensure!(
+        download_origin::enabled(),
+        "{}",
+        crate::i18n::text(lang, "err.origins_disabled")
+    );
     let page = download_origin::web_url(page);
-    ensure!(!page.is_empty(), "{}", crate::i18n::text(lang, "err.page_unavailable"));
+    ensure!(
+        !page.is_empty(),
+        "{}",
+        crate::i18n::text(lang, "err.page_unavailable")
+    );
     Ok(page)
 }
 
