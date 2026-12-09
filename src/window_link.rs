@@ -51,7 +51,7 @@ impl Default for WindowLinkRust {
 
 impl ffi::WindowLink {
     pub fn request(&self, command: &QString) {
-        let _ = writeln!(std::io::stdout().lock(), "{}", command.to_string());
+        let _ = writeln!(std::io::stdout().lock(), "{command}");
     }
 
     pub fn poll(mut self: Pin<&mut Self>) {
