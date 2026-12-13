@@ -7,7 +7,20 @@ export APPIMAGE_EXTRACT_AND_RUN=1
 export PATH="$PWD/tools:$PATH"
 export QMAKE=/usr/bin/qmake6
 export QML_SOURCES_PATHS="$PWD/qml"
-export EXTRA_PLATFORM_PLUGINS="libqwayland-egl.so;libqwayland-generic.so"
+# Qt 6.10+ merges libqwayland-egl.so and libqwayland-generic.so into libqwayland.so.
+qt_platforms="$("$QMAKE" -query QT_INSTALL_PLUGINS)/platforms"
+wayland_plugins=()
+for candidate in libqwayland.so libqwayland-egl.so libqwayland-generic.so; do
+    if [[ -f "$qt_platforms/$candidate" ]]; then
+        wayland_plugins+=("$candidate")
+    fi
+done
+if [[ "${#wayland_plugins[@]}" -eq 0 ]]; then
+    echo "No Qt Wayland platform plugins found in $qt_platforms" >&2
+    exit 1
+fi
+EXTRA_PLATFORM_PLUGINS=$(IFS=';'; echo "${wayland_plugins[*]}")
+export EXTRA_PLATFORM_PLUGINS
 export EXTRA_QT_MODULES="svg;waylandcompositor"
 export OUTPUT="$PWD/dist/Downloads-Triage-x86_64.AppImage"
 if [[ -n "${DOWNLOADS_TRIAGE_VERSION:-}" ]]; then
