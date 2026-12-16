@@ -39,6 +39,7 @@ pub struct Condition {
     pub domain: String,
 }
 impl Condition {
+    #[cfg(test)]
     fn validate(&self) -> Result<()> {
         self.validate_for(crate::i18n::configured_language())
     }
