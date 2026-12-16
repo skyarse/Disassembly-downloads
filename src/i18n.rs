@@ -15,6 +15,18 @@ fn ru_map() -> &'static BTreeMap<String, String> {
 }
 
 pub fn detect_system_language() -> &'static str {
+    if let Ok(value) = std::env::var("LANGUAGE") {
+        for part in value.split(':') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.to_ascii_lowercase().starts_with("ru") {
+                return "ru";
+            }
+            return "en";
+        }
+    }
     for variable in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(value) = std::env::var(variable) {
             let trimmed = value.trim();
@@ -65,10 +77,26 @@ pub fn text(language: &str, key: &str) -> String {
 }
 
 pub fn format(language: &str, key: &str, args: &[(&str, String)]) -> String {
-    let mut output = text(language, key);
-    for (name, value) in args {
-        output = output.replace(&format!("{{{name}}}"), value);
+    let template = text(language, key);
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template.as_str();
+    while let Some((before, after_open)) = rest.split_once('{') {
+        output.push_str(before);
+        let Some((name, after_close)) = after_open.split_once('}') else {
+            output.push('{');
+            output.push_str(after_open);
+            return output;
+        };
+        if let Some((_, value)) = args.iter().find(|(arg, _)| *arg == name) {
+            output.push_str(value);
+        } else {
+            output.push('{');
+            output.push_str(name);
+            output.push('}');
+        }
+        rest = after_close;
     }
+    output.push_str(rest);
     output
 }
 

@@ -2,10 +2,14 @@ const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
 const memoryPending = new Map();
 const memoryPageMeta = new Map();
+const pendingWrites = new Map();
+const finishedIds = new Set();
 const pendingPrefix = "pending:";
 const metaPrefix = "meta:";
 const maxStoredTabs = 100;
+const maxSessionEntries = 100;
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
+const videoExtensions = new Set(["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv"]);
 const multiPartSuffixes = new Set([
     "co.uk", "org.uk", "ac.uk", "gov.uk",
     "com.au", "net.au", "org.au",
@@ -82,6 +86,31 @@ function isOriginOnly(address) {
     }
 }
 
+function isEmbeddedReferrer(url) {
+    const path = url.pathname.toLowerCase();
+    return (
+        /(?:^|\/)(?:frame\d*|iframe\d*|embed|player|widget)(?:[./_-]|$)/.test(path)
+        || url.searchParams.has("play")
+    );
+}
+
+function isVideoFilename(filename) {
+    const base = String(filename || "").split("/").pop() || "";
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0) return false;
+    return videoExtensions.has(base.slice(dot + 1).toLowerCase());
+}
+
+function cleanTabTitle(raw) {
+    return String(raw || "")
+        .replace(/\s*\[\d+\s*[-–—]\s*\d+\s*из\s*\d+\+?\].*$/i, "")
+        .replace(/\s*\[\d+\s*из\s*\d+\+?\].*$/i, "")
+        .replace(/\s*[-|—–]\s*смотреть\s+онлайн.*$/i, "")
+        .replace(/\s*[-|—–]\s*animevost.*$/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
 function siteKey(hostname) {
     const normalized = (hostname || "").toLowerCase().replace(/\.$/, "");
     if (!normalized || normalized === "localhost" || /^[0-9.]+$/.test(normalized) || normalized.includes(":")) {
@@ -135,16 +164,18 @@ function resolvePage(item, file, tabs) {
         }
         try {
             const refUrl = new URL(referrer);
-            const matched = pickMatchingTab(
-                tabs,
-                url => url.origin === refUrl.origin && !isOriginOnly(url.href),
-                file,
-            ) || pickMatchingTab(
-                tabs,
-                url => sameSite(url.hostname, refUrl.hostname) && !isOriginOnly(url.href),
-                file,
-            );
-            if (matched) return matched;
+            if (isOriginOnly(referrer) || isEmbeddedReferrer(refUrl)) {
+                const matched = pickMatchingTab(
+                    tabs,
+                    url => url.origin === refUrl.origin && !isOriginOnly(url.href),
+                    file,
+                ) || pickMatchingTab(
+                    tabs,
+                    url => sameSite(url.hostname, refUrl.hostname) && !isOriginOnly(url.href),
+                    file,
+                );
+                if (matched) return matched;
+            }
         } catch {}
         return referrer;
     }
@@ -217,16 +248,37 @@ function mergeTabs(primary, secondary) {
     return [...merged.values()];
 }
 
+async function pruneSessionPrefix(prefix) {
+    if (!api.storage?.session?.get || !api.storage?.session?.remove) return;
+    try {
+        const all = await api.storage.session.get(null);
+        if (!all || typeof all !== "object") return;
+        const matching = Object.entries(all)
+            .filter(([key]) => key.startsWith(prefix))
+            .map(([key, value]) => ({
+                key,
+                ts: typeof value?.ts === "number" ? value.ts : 0,
+            }));
+        if (matching.length <= maxSessionEntries) return;
+        matching.sort((a, b) => a.ts - b.ts);
+        const stale = matching.slice(0, matching.length - maxSessionEntries).map(entry => entry.key);
+        if (stale.length) {
+            await api.storage.session.remove(stale);
+        }
+    } catch {}
+}
+
 async function storePending(id, tabs) {
-    if (!tabs.length) return;
+    if (!tabs.length || finishedIds.has(id)) return;
     const key = pendingPrefix + id;
     if (api.storage?.session?.set) {
         try {
-            await api.storage.session.set({ [key]: tabs });
+            await api.storage.session.set({ [key]: { ts: Date.now(), tabs } });
+            await pruneSessionPrefix(pendingPrefix);
             return;
         } catch {}
     }
-    if (memoryPending.size >= 200) {
+    if (memoryPending.size >= maxSessionEntries) {
         const oldest = memoryPending.keys().next().value;
         if (oldest !== undefined) memoryPending.delete(oldest);
     }
@@ -240,9 +292,9 @@ async function takePending(id) {
     if (api.storage?.session?.get) {
         try {
             const data = await api.storage.session.get(key);
-            if (Array.isArray(data?.[key]) && data[key].length) {
-                saved = data[key];
-            }
+            const raw = data?.[key];
+            const tabs = Array.isArray(raw) ? raw : (Array.isArray(raw?.tabs) ? raw.tabs : []);
+            if (tabs.length) saved = tabs;
             if (api.storage.session.remove) {
                 await api.storage.session.remove(key);
             }
@@ -258,6 +310,14 @@ async function dropPending(id) {
             await api.storage.session.remove(pendingPrefix + id);
         } catch {}
     }
+}
+
+function markFinished(id) {
+    if (finishedIds.size >= 500) {
+        const oldest = finishedIds.values().next().value;
+        if (oldest !== undefined) finishedIds.delete(oldest);
+    }
+    finishedIds.add(id);
 }
 
 function sanitizeEpisodesById(raw) {
@@ -279,7 +339,7 @@ function sanitizeEpisodesById(raw) {
 
 function extractDownloadVideoId(item) {
     if (typeof item?.referrer === "string") {
-        const match = item.referrer.match(/[?&]play=(\d{5,})\b/);
+        const match = item.referrer.match(/[?&]play=(\d{5,})(?:[&#]|$)/);
         if (match) return match[1];
     }
     if (typeof item?.filename === "string") {
@@ -300,12 +360,13 @@ async function storePageMeta(pageUrl, title, episode, episodesById) {
     const cleanUrl = webAddress(pageUrl, true);
     if (!cleanUrl) return;
     const entry = {
+        ts: Date.now(),
         title: typeof title === "string" ? title.trim().slice(0, 200) : "",
         episode: typeof episode === "string" ? episode.trim().slice(0, 64) : "",
         episodesById: sanitizeEpisodesById(episodesById),
     };
     if (!entry.title && !entry.episode && !Object.keys(entry.episodesById).length) return;
-    if (memoryPageMeta.size >= 200) {
+    if (memoryPageMeta.size >= maxSessionEntries) {
         const oldest = memoryPageMeta.keys().next().value;
         if (oldest !== undefined) memoryPageMeta.delete(oldest);
     }
@@ -313,6 +374,7 @@ async function storePageMeta(pageUrl, title, episode, episodesById) {
     if (api.storage?.session?.set) {
         try {
             await api.storage.session.set({ [metaPrefix + cleanUrl]: entry });
+            await pruneSessionPrefix(metaPrefix);
         } catch {}
     }
 }
@@ -335,16 +397,21 @@ async function resolveTitle(page, item, tabs) {
     if (!page) return "";
     const meta = await readPageMeta(page);
     const videoId = extractDownloadVideoId(item);
-    const matchedEpisode = (videoId && meta?.episodesById?.[videoId]) || meta?.episode || "";
+    const isVideo = isVideoFilename(item?.filename);
+    const matchedEpisode =
+        (videoId && meta?.episodesById?.[videoId])
+        || (isVideo ? meta?.episode || "" : "");
     if (meta?.title && matchedEpisode) {
         return `${meta.title} — ${matchedEpisode}`;
     }
     if (meta?.title) return meta.title;
     const matchedTab = tabs.find(tab => tab.url === page && tab.title);
-    if (matchedTab && matchedEpisode) {
-        return `${matchedTab.title} — ${matchedEpisode}`;
+    if (!matchedTab) return "";
+    const cleaned = cleanTabTitle(matchedTab.title);
+    if (cleaned && matchedEpisode) {
+        return `${cleaned} — ${matchedEpisode}`;
     }
-    return matchedTab ? matchedTab.title : "";
+    return cleaned || matchedTab.title;
 }
 
 async function status(error = "") {
@@ -354,26 +421,55 @@ async function status(error = "") {
 
 if (api.runtime?.onMessage?.addListener) {
     api.runtime.onMessage.addListener((message, sender) => {
+        if (message?.type === "clear_badge") {
+            return status().then(() => ({ ok: true }));
+        }
         if (message?.type !== "page_meta" || sender?.tab?.incognito) return;
         const pageUrl = message.url || sender?.tab?.url || "";
-        storePageMeta(pageUrl, message.title, message.episode, message.episodesById);
+        return storePageMeta(pageUrl, message.title, message.episode, message.episodesById)
+            .then(() => ({ ok: true }));
     });
 }
 
 if (api.downloads.onCreated) {
-    api.downloads.onCreated.addListener(async item => {
+    api.downloads.onCreated.addListener(item => {
         if (!item || item.incognito || typeof item.id !== "number") return;
-        const tabs = await snapshotTabs();
-        await storePending(item.id, tabs);
+        finishedIds.delete(item.id);
+        const work = (async () => {
+            const tabs = await snapshotTabs();
+            if (!finishedIds.has(item.id)) {
+                await storePending(item.id, tabs);
+            }
+        })();
+        pendingWrites.set(item.id, work);
+        work.finally(() => {
+            if (pendingWrites.get(item.id) === work) {
+                pendingWrites.delete(item.id);
+            }
+        });
+        return work;
+    });
+}
+
+if (api.downloads.onErased) {
+    api.downloads.onErased.addListener(id => {
+        markFinished(id);
+        return dropPending(id);
     });
 }
 
 api.downloads.onChanged.addListener(async delta => {
     if (delta.state?.current === "interrupted") {
+        markFinished(delta.id);
+        const inflight = pendingWrites.get(delta.id);
+        if (inflight) await inflight;
         await dropPending(delta.id);
         return;
     }
     if (delta.state?.current !== "complete") return;
+    const inflight = pendingWrites.get(delta.id);
+    if (inflight) await inflight;
+    markFinished(delta.id);
     const savedTabs = await takePending(delta.id);
     try {
         const [item] = await api.downloads.search({ id: delta.id });

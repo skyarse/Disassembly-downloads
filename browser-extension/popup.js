@@ -32,6 +32,8 @@ const messages = {
         openSource: "Open source page",
         hideFromList: "Hide from list",
         restoreHidden: "Show hidden",
+        retry: "Retry",
+        removedGone: "File was deleted or moved outside watched folders.",
     },
     ru: {
         title: "Загрузки на разбор",
@@ -52,6 +54,8 @@ const messages = {
         openSource: "Открыть страницу загрузки",
         hideFromList: "Скрыть из списка",
         restoreHidden: "Вернуть скрытые",
+        retry: "Повторить",
+        removedGone: "Файл был удалён или перенесён вне отслеживаемых папок.",
     },
 };
 
@@ -186,6 +190,7 @@ function createRow(file, showSourceButton) {
                 id: file.id,
             });
             if (!result.available) {
+                showMessage(t("removedGone"));
                 removeFileById(file.id);
                 return;
             }
@@ -243,9 +248,16 @@ function renderState() {
     const uniqueRecent = state.recentFiles.filter(file => !pageIds.has(file.id));
     const totalCount = state.pageFiles.length + uniqueRecent.length;
 
+    if (totalCount === 0 && state.query) {
+        state.query = "";
+        if (filterInput) filterInput.value = "";
+    }
+
     if (filterInput) {
-        filterInput.hidden = totalCount < 5;
+        const showFilter = totalCount >= 5 || state.query.trim().length > 0;
+        filterInput.hidden = !showFilter;
         filterInput.placeholder = t("filterPlaceholder");
+        filterInput.setAttribute("aria-label", t("filterPlaceholder"));
     }
 
     const needle = state.query.trim().toLowerCase();
@@ -309,6 +321,11 @@ async function load(page) {
             length += size;
         }
         if (batch.length) result = await request({ ...query, candidates: batch });
+    }
+    if (api.runtime?.sendMessage) {
+        try {
+            api.runtime.sendMessage({ type: "clear_badge" });
+        } catch {}
     }
     state.page = page;
     state.pageFiles = (result.files || []).filter(file => file.available !== false);

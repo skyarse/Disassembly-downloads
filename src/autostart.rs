@@ -38,7 +38,6 @@ pub(crate) fn executable_argument(path: &Path) -> Result<String> {
 }
 
 pub fn set(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
-    fs::create_dir_all(directory)?;
     let target = directory.join("net.skyarse.DownloadsTriage.desktop");
     if let Ok(metadata) = fs::symlink_metadata(&target) {
         ensure!(
@@ -57,6 +56,7 @@ pub fn set(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
         }
         return Ok(());
     }
+    fs::create_dir_all(directory)?;
     ensure!(
         executable.is_absolute() && executable.is_file(),
         "Не найден исполняемый файл приложения"
@@ -73,11 +73,17 @@ pub fn set(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(temporary, target)?;
-    fs::File::open(directory)?.sync_all()?;
-    Ok(())
+    let write_result = (|| -> Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &target)?;
+        fs::File::open(directory)?.sync_all()?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write_result
 }
 
 #[cfg(test)]

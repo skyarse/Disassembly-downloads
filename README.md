@@ -20,7 +20,8 @@ For automatic updates on Linux, add the AppImage to [Gear Lever](https://github.
 - **Rules, exclusions, and categories:** Combine compound extensions (such as `tar.gz`, `tar.xz`), glob filename patterns, and download source domains. Exclusions take priority, followed by the first matching active rule.
 - **Multiple watched folders and cross-drive transfers:** Watch several top-level folders with per-folder auto-sort and **New files only** backlog protection. Categories can point to subfolders or existing directories on other drives, bound by persistent filesystem volume IDs.
 - **Safe transfers and undo:** Verifies file metadata and SHA-256 before moving, uses atomic `renameat2(RENAME_NOREPLACE)` to prevent overwrites, appends `(2)` on name collisions (preserving compound extensions), records intent in SQLite for crash recovery, and supports undoing individual files, bundles, or entire runs.
-- **Series seasons, bundles, and duplicates:** Groups matching subtitles with video files, sorts episodes into season folders (`S02E03` → `Season 02` / `Сезон 02`), supports explicit folder or multi-file bundles, and searches folders for content duplicates by SHA-256.
+- **Queue triage and Trash:** Review pending files, assign categories, defer items, search for content duplicates by SHA-256, or move ready files (and companion subtitles) to the system Trash with a confirmation dialog.
+- **Series seasons and bundles:** Groups matching subtitles with video files, sorts episodes into season folders (`S02E03`, `S1E2`, or `2x05` → `Season 02` / `Сезон 02`), and supports explicit folder or multi-file bundles.
 - **System tray and autostart:** Closing an idle window unloads the UI process while background sorting continues in the tray. Login autostart updates its AppImage path automatically on launch.
 - **Languages and themes:** English and Russian interface with `System` auto-detection (English fallback) and `System`, `Light`, and `Dark` themes, all switching without restarting.
 
@@ -33,11 +34,12 @@ Open **Settings → Download sources**, enable browser integration, and click **
 
 What it provides (all stored locally; private/incognito downloads are ignored):
 
-- **Browser → Dolphin:** Click the extension icon on any web page in Firefox, Chrome, or Chromium to see files already downloaded from that page and click **Show in Dolphin**. The lookup follows moves made by Downloads Triage and captures the active tab URL when a site strips `Referer` across CDN redirects.
+- **Browser → Dolphin:** Click the extension icon on any tab (including the new-tab page) in Firefox, Chrome, or Chromium to see downloads from the current page and **Recent downloads** across sites, filter by name or folder, hide entries (`×`) or restore hidden ones, open the original page (`↗`), and reveal files with **In Dolphin** even after Downloads Triage has moved them to another folder or drive.
 - **Dolphin → Browser:** Right-click any tracked file in Dolphin and choose **Open Download Page** or **Open File Download Link**. Tracked files are still recognized after renaming or moving to another drive.
+- **Numeric download renaming:** Optionally rename files with numeric IDs (such as `_133337474.mp4`) from the saved source page title when sorting (and automatically on completion in automatic mode). On AnimeVost mirrors (`animevost.org` / `*.vost.pw`), a local content script also detects the selected episode title.
 - **In-app source visibility:** The queue displays the download source host with a button to open the original page, and sorting rules can filter by source domain.
 
-When you move the AppImage, launching the moved AppImage repairs the browser bridge and autostart entries automatically. If needed, click **Repair browser connection** in Settings.
+When you move the AppImage, launching the moved AppImage repairs the browser bridge and autostart entries automatically. The generated native messaging bridge also handles sandboxed Flatpak Firefox environments without FUSE via `APPIMAGE_EXTRACT_AND_RUN=1` (when Firefox has host home access). If needed, click **Repair browser connection** in Settings.
 
 ## Settings and Data Paths
 

@@ -84,7 +84,22 @@ li {
 button {
     padding: 5px 8px;
     font: inherit;
+    color: inherit;
+    background: Field;
+    border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas);
+    border-radius: 4px;
     cursor: pointer;
+}
+
+button:focus-visible,
+#filter:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+}
+
+button:disabled {
+    opacity: 0.5;
+    cursor: default;
 }
 
 .source-btn,

@@ -1,6 +1,8 @@
 name: Trivy Release Scan
 
 on:
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
       tag:

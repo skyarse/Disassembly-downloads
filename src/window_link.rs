@@ -35,9 +35,23 @@ impl Default for WindowLinkRust {
     fn default() -> Self {
         let (sender, messages) = mpsc::sync_channel(8);
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
-                    return;
+            let mut stdin = std::io::stdin().lock();
+            let mut buffer = Vec::new();
+            loop {
+                buffer.clear();
+                match stdin.read_until(b'\n', &mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        while matches!(buffer.last(), Some(b'\n' | b'\r')) {
+                            buffer.pop();
+                        }
+                        let Ok(line) = String::from_utf8(buffer.clone()) else {
+                            continue;
+                        };
+                        if sender.send(line).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             let _ = sender.send(r#"{"window_action":"quit"}"#.into());

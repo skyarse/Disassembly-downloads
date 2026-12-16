@@ -2,6 +2,8 @@
     const api = globalThis.browser ?? globalThis.chrome;
     if (!api?.runtime?.sendMessage) return;
 
+    const EPISODE_RE = /(?:^|[^\p{L}\p{N}_])(?:\d+\s*(?:серия|серии|эпизод|ova|ова|спешл|special|фильм)|(?:серия|эпизод|ova|ова|спешл|special)\s*\d+)(?=$|[^\p{L}\p{N}_])/iu;
+
     function cleanTitle(raw) {
         return String(raw || "")
             .replace(/\s*\[\d+\s*[-–—]\s*\d+\s*из\s*\d+\+?\].*$/i, "")
@@ -18,17 +20,26 @@
         const cleaned = cleanTitle(raw);
         if (!cleaned) return "";
         const slash = cleaned.indexOf(" / ");
-        return slash > 2 ? cleaned.slice(0, slash).trim() : cleaned;
+        if (slash > 2) {
+            const left = cleaned.slice(0, slash).trim();
+            const right = cleaned.slice(slash + 3).trim();
+            if (/[А-Яа-яЁё]/.test(left) && !/[А-Яа-яЁё]/.test(right)) {
+                return left;
+            }
+        }
+        return cleaned;
     }
 
     function extractEpisodeText(element) {
         if (!element) return "";
         const text = String(element.textContent || "").replace(/\s+/g, " ").trim();
         if (!text || text.length > 48) return "";
-        if (/(?:\b\d+\s*(?:серия|серии|эпизод|ova|ова|спешл|special|фильм)\b|\b(?:серия|эпизод|ova|ова|спешл|special)\s*\d+\b)/i.test(text)) {
-            return text;
-        }
-        return "";
+        return EPISODE_RE.test(text) ? text : "";
+    }
+
+    function extractNumericId(text) {
+        const match = String(text || "").match(/(?:^|[^\d])(\d{5,})(?=$|[^\d])/);
+        return match ? match[1] : "";
     }
 
     function collectEpisodesById() {
@@ -50,24 +61,34 @@
                 el.getAttribute?.("href") || "",
             ];
             for (const src of sources) {
-                const match = src.match(/\b(\d{5,})\b/);
-                if (match) {
-                    add(match[1], label);
+                const id = extractNumericId(src);
+                if (id) {
+                    add(id, label);
                     break;
                 }
             }
         }
 
-        const scriptPattern = /["']([^"']{1,48})["']\s*:\s*["'](\d{5,})["']/g;
+        const scriptPattern = /["']([^"']{1,48})["']\s*:\s*["']?(\d{5,})["']?/g;
         for (const script of document.querySelectorAll("script:not([src])")) {
             const text = script.textContent || "";
-            if (!text.includes("серия") && !text.includes("OVA") && !text.includes("спешл")) {
+            const lower = text.toLowerCase();
+            if (
+                !lower.includes("серия")
+                && !lower.includes("серии")
+                && !lower.includes("эпизод")
+                && !lower.includes("ova")
+                && !lower.includes("ова")
+                && !lower.includes("спешл")
+                && !lower.includes("фильм")
+            ) {
                 continue;
             }
+            scriptPattern.lastIndex = 0;
             let match;
             while ((match = scriptPattern.exec(text)) !== null) {
                 const label = match[1].replace(/\s+/g, " ").trim();
-                if (/(?:\b\d+\s*(?:серия|серии|эпизод|ova|ова|спешл|special|фильм)\b|\b(?:серия|эпизод|ova|ова|спешл|special)\s*\d+\b)/i.test(label)) {
+                if (EPISODE_RE.test(label)) {
                     add(match[2], label);
                 }
             }
@@ -78,7 +99,7 @@
     function detectActiveEpisode(episodesById) {
         for (const frame of document.querySelectorAll("iframe[src]")) {
             const src = frame.getAttribute("src") || "";
-            const match = src.match(/[?&]play=(\d{5,})\b/);
+            const match = src.match(/[?&]play=(\d{5,})(?:[&#]|$)/);
             if (match && episodesById[match[1]]) {
                 return episodesById[match[1]];
             }
@@ -122,13 +143,14 @@
         const episodesById = collectEpisodesById();
         const episode = explicitEpisode || detectActiveEpisode(episodesById);
         if (!title && !episode && !Object.keys(episodesById).length) return;
-        const signature = JSON.stringify([title, episode, episodesById]);
+        const url = String(globalThis.location?.href || "");
+        const signature = JSON.stringify([url, title, episode, episodesById]);
         if (signature === lastSent) return;
         lastSent = signature;
         try {
             api.runtime.sendMessage({
                 type: "page_meta",
-                url: location.href,
+                url,
                 title,
                 episode,
                 episodesById,
@@ -145,6 +167,24 @@
             setTimeout(() => report(), 200);
         }
     }, true);
+
+    if (typeof MutationObserver === "function" && document.body) {
+        let scheduled = false;
+        const observer = new MutationObserver(() => {
+            if (scheduled) return;
+            scheduled = true;
+            setTimeout(() => {
+                scheduled = false;
+                report();
+            }, 250);
+        });
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["src", "class"],
+        });
+    }
 
     report();
     setTimeout(() => report(), 800);

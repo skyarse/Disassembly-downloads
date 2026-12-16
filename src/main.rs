@@ -48,13 +48,16 @@ fn main() {
     }
     let version = option_env!("DOWNLOADS_TRIAGE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     let display_name = i18n::text(i18n::configured_language(), "app.name");
-    let mut app =
-        bridge::ffi::create_application(std::env::args().collect(), version, &display_name);
+    let raw_args = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    let queue_window = raw_args.iter().any(|arg| arg == "--queue-window");
+    let mut app = bridge::ffi::create_application(raw_args, version, &display_name);
     let mut engine = QQmlApplicationEngine::new();
     let Some(engine) = engine.as_mut() else {
         std::process::exit(1)
     };
-    let entry = if std::env::args().any(|arg| arg == "--queue-window") {
+    let entry = if queue_window {
         "qrc:/qt/qml/net/skyarse/DownloadsTriage/qml/Main.qml"
     } else {
         "qrc:/qt/qml/net/skyarse/DownloadsTriage/qml/TrayHost.qml"

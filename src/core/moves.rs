@@ -310,7 +310,9 @@ impl Engine {
             let (directory, device) =
                 self.resolve_destination(root, Path::new(&group.folder), false)?;
             if !primary.snapshot.directory && media::video(&primary.source) {
-                let current = self.subtitle_catalog(&self.source_entries(root)?);
+                let origins_db = download_origin::open_readonly(&self.state_directory);
+                let current =
+                    self.subtitle_catalog(&self.source_entries(root)?, origins_db.as_ref());
                 if let Some(subtitles) = current.files.get(&primary.source) {
                     for subtitle in subtitles {
                         if group.entries.iter().any(|entry| &entry.source == subtitle) {
@@ -471,11 +473,28 @@ impl Engine {
         );
         if device == expected.stamp.dev {
             rename_noreplace(source, destination)?;
-            let moved = Snapshot::read(destination)?;
-            ensure!(
-                expected.same_content(&moved),
-                "Файл изменился во время переноса"
-            );
+            let meta = fs::symlink_metadata(destination)?;
+            let moved_stamp = Stamp::of(&meta);
+            let moved = if !expected.directory
+                && moved_stamp.dev == expected.stamp.dev
+                && moved_stamp.ino == expected.stamp.ino
+                && moved_stamp.size == expected.stamp.size
+                && moved_stamp.mtime == expected.stamp.mtime
+                && moved_stamp.mtime_ns == expected.stamp.mtime_ns
+            {
+                Snapshot {
+                    stamp: moved_stamp,
+                    hash: expected.hash.clone(),
+                    directory: false,
+                }
+            } else {
+                let read = Snapshot::read(destination)?;
+                ensure!(
+                    expected.same_content(&read),
+                    "Файл изменился во время переноса"
+                );
+                read
+            };
             return Ok(moved);
         }
 
@@ -493,26 +512,52 @@ impl Engine {
             "UPDATE copies SET fingerprint=?2 WHERE operation=?1",
             params![id, serde_json::to_string(&staged)?],
         )?;
-        expected.verify(source)?;
+        ensure!(
+            Stamp::of(&fs::symlink_metadata(source)?) == expected.stamp,
+            "Файл изменился во время переноса"
+        );
         ensure!(
             staged.stamp.dev == device && fs::metadata(destination_parent)?.dev() == device,
             "Диск назначения отключён или изменился"
         );
         rename_noreplace(&temporary, destination)?;
-        let published = Snapshot::read(destination)?;
+        let published = if !expected.directory {
+            let meta = fs::symlink_metadata(destination)?;
+            let stamp = Stamp::of(&meta);
+            ensure!(
+                stamp.dev == staged.stamp.dev
+                    && stamp.ino == staged.stamp.ino
+                    && stamp.size == staged.stamp.size
+                    && stamp.mtime == staged.stamp.mtime
+                    && stamp.mtime_ns == staged.stamp.mtime_ns,
+                "Итоговая копия не прошла проверку"
+            );
+            Snapshot {
+                stamp,
+                hash: staged.hash.clone(),
+                directory: false,
+            }
+        } else {
+            let read = Snapshot::read(destination)?;
+            ensure!(
+                staged.same_content(&read),
+                "Итоговая копия не прошла проверку"
+            );
+            read
+        };
         ensure!(
-            staged.same_content(&published),
-            "Итоговая копия не прошла проверку"
+            Stamp::of(&fs::symlink_metadata(source)?) == expected.stamp,
+            "Исходник изменился"
         );
-        let _ = super::download_origin::carry_in(&self.state_directory, expected, &published);
-        expected.verify(source)?;
         rename_noreplace(source, &holding)?;
         let ready = (|| -> Result<()> {
-            published.verify(destination)?;
-            let held = Snapshot::read(&holding)?;
+            let held_stamp = Stamp::of(&fs::symlink_metadata(&holding)?);
             ensure!(
-                expected.same_content(&held)
-                    && Stamp::of(&fs::symlink_metadata(&holding)?) == held.stamp,
+                held_stamp.dev == expected.stamp.dev
+                    && held_stamp.ino == expected.stamp.ino
+                    && held_stamp.size == expected.stamp.size
+                    && held_stamp.mtime == expected.stamp.mtime
+                    && held_stamp.mtime_ns == expected.stamp.mtime_ns,
                 "Исходник изменился"
             );
             ensure!(
@@ -539,6 +584,12 @@ impl Engine {
             )
         })?;
         sync_dir(source_parent)?;
+        let _ = super::download_origin::carry_in(
+            &self.state_directory,
+            expected,
+            &published,
+            Some(destination),
+        );
         Ok(published)
     }
 
@@ -666,26 +717,55 @@ impl Engine {
         Ok((result, skipped))
     }
 
-    pub(super) fn trash_items(&mut self, ids: &[String]) -> Result<usize> {
+    pub(super) fn trash_items(&mut self, ids: &[String]) -> (usize, Option<anyhow::Error>) {
+        let lang = crate::i18n::resolve_language(&self.config.language);
+        let mut seen = HashSet::new();
         let mut paths = Vec::new();
         for id in ids {
-            let item = self.pending.get(id).context("Предпросмотр устарел")?;
-            let _ = self.registered_root(&item.path)?;
-            if let Some(snapshot) = item.snapshot.as_ref() {
-                snapshot.verify(&item.path)?;
-            } else {
-                ensure!(present(&item.path), "Файл больше не найден");
+            let Some(item) = self.pending.get(id) else {
+                return (
+                    0,
+                    Some(anyhow::anyhow!(
+                        "{}",
+                        crate::i18n::text(lang, "err.preview_stale")
+                    )),
+                );
+            };
+            if let Err(error) = self.registered_root(&item.path) {
+                return (0, Some(error));
             }
-            paths.push(item.path.clone());
+            let Some(snapshot) = item.snapshot.as_ref() else {
+                return (
+                    0,
+                    Some(anyhow::anyhow!(
+                        "{}",
+                        crate::i18n::text(lang, "err.not_ready_trash")
+                    )),
+                );
+            };
+            if let Err(error) = snapshot.verify(&item.path) {
+                return (0, Some(error));
+            }
+            if seen.insert(item.path.clone()) {
+                paths.push(item.path.clone());
+            }
             for companion in &item.companions {
-                if present(companion) {
-                    paths.push(companion.clone());
+                if let Some(comp_snap) = self.snapshots.get(companion) {
+                    if let Err(error) = comp_snap.verify(companion) {
+                        return (0, Some(error));
+                    }
+                    if seen.insert(companion.clone()) {
+                        paths.push(companion.clone());
+                    }
                 }
             }
         }
+        self.preview = None;
         let mut trashed = 0;
         for path in paths {
-            move_to_trash(&path)?;
+            if let Err(error) = move_to_trash(&path) {
+                return (trashed, Some(error));
+            }
             self.directories.remove(&path);
             let _ = self
                 .db
@@ -695,8 +775,27 @@ impl Engine {
                 .execute("DELETE FROM manual_only WHERE path=?1", [bytes(&path)]);
             trashed += 1;
         }
-        Ok(trashed)
+        (trashed, None)
     }
+}
+
+fn current_deletion_date() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return "2026-01-01T00:00:00".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
 }
 
 fn xdg_trash_fallback(path: &Path) -> Result<()> {
@@ -705,6 +804,12 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
     let info_dir = data.join("Trash/info");
     fs::create_dir_all(&files_dir)?;
     fs::create_dir_all(&info_dir)?;
+    let source_dev = fs::symlink_metadata(path)?.dev();
+    let trash_dev = fs::metadata(&files_dir)?.dev();
+    ensure!(
+        source_dev == trash_dev,
+        "Не удалось переместить файл с другого диска в корзину без gio/kioclient"
+    );
     let name = path
         .file_name()
         .context("Недопустимое имя файла")?
@@ -721,8 +826,8 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
             }
         })
         .collect();
-    let info_body =
-        format!("[Trash Info]\nPath={encoded_path}\nDeletionDate=1970-01-01T00:00:00\n");
+    let deletion_date = current_deletion_date();
+    let info_body = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n");
     for index in 1..=10000usize {
         let candidate_name = if index == 1 {
             name.to_string()
@@ -746,11 +851,21 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
             let _ = fs::remove_file(&info_path);
             continue;
         }
-        if fs::rename(path, &target_path).is_ok() {
-            return Ok(());
+        match rename_noreplace(path, &target_path) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists) =>
+            {
+                let _ = fs::remove_file(&info_path);
+                continue;
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&info_path);
+                bail!("Не удалось переместить файл в корзину");
+            }
         }
-        let _ = fs::remove_file(&info_path);
-        bail!("Не удалось переместить файл в корзину");
     }
     bail!("Не удалось выбрать имя в корзине")
 }
@@ -767,17 +882,19 @@ fn move_to_trash(path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    if host_command("kioclient")
-        .args(["move", "--"])
-        .arg(path)
-        .arg("trash:/")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return Ok(());
+    for cli in ["kioclient", "kioclient5"] {
+        if host_command(cli)
+            .args(["--noninteractive", "move", "--"])
+            .arg(path)
+            .arg("trash:/")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return Ok(());
+        }
     }
     xdg_trash_fallback(path)
 }

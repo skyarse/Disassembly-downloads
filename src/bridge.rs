@@ -109,9 +109,15 @@ impl Default for BackendRust {
                 let response = match &mut engine {
                     Ok(engine) => engine.command(&command),
                     Err(error) => {
-                        let request =
-                            serde_json::from_str::<serde_json::Value>(&command).unwrap_or_default();
-                        serde_json::json!({"error": format!("{error:#}"), "request_id":request["request_id"], "operation":request["op"]}).to_string()
+                        let lang = crate::i18n::configured_language();
+                        serde_json::json!({
+                            "language": lang,
+                            "strings": crate::i18n::catalog(lang),
+                            "error": format!("{error:#}"),
+                            "request_id": operation["request_id"],
+                            "operation": operation["op"],
+                        })
+                        .to_string()
                     }
                 };
                 if results.send(response).is_err() {
@@ -119,7 +125,19 @@ impl Default for BackendRust {
                 }
                 if matches!(
                     operation["op"].as_str(),
-                    Some("tick" | "tray_tick" | "scan" | "init")
+                    Some(
+                        "tick"
+                            | "tray_tick"
+                            | "scan"
+                            | "init"
+                            | "apply_move"
+                            | "undo"
+                            | "undo_batch"
+                            | "trash"
+                            | "save"
+                            | "import"
+                            | "set_autostart"
+                    )
                 ) {
                     next_tick = Instant::now() + interval;
                 }

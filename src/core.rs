@@ -39,15 +39,21 @@ pub struct Condition {
     pub domain: String,
 }
 impl Condition {
+    #[cfg(test)]
     fn validate(&self) -> Result<()> {
+        self.validate_for(crate::i18n::configured_language())
+    }
+    fn validate_for(&self, lang: &str) -> Result<()> {
         ensure!(
             !self.extensions.is_empty() || !self.pattern.is_empty() || !self.domain.is_empty(),
-            "Укажите расширение, шаблон или домен сайта"
+            "{}",
+            crate::i18n::text(lang, "err.condition_empty")
         );
         for ext in &self.extensions {
             ensure!(
                 !ext.split('.').any(str::is_empty) && !ext.contains(['/', '\\', '*', '?']),
-                "Укажите расширение без начальной точки, пустых частей и шаблонов, например zip или tar.gz"
+                "{}",
+                crate::i18n::text(lang, "err.condition_extension")
             );
         }
         if !self.pattern.is_empty() {
@@ -65,7 +71,8 @@ impl Condition {
                             || ch.is_control()
                             || matches!(ch, '/' | '\\' | ':' | '*' | '?')
                     }),
-                "Укажите корректный домен сайта, например github.com"
+                "{}",
+                crate::i18n::text(lang, "err.condition_domain")
             );
         }
         Ok(())
@@ -312,7 +319,8 @@ impl Config {
         );
         ensure!(
             self.root.is_absolute() && self.sources.iter().all(|source| source.path.is_absolute()),
-            "Выберите существующую папку загрузок"
+            "{}",
+            crate::i18n::text(lang, "err.choose_downloads_folder")
         );
         let mut roots = vec![self.root.as_path()];
         for source in &self.sources {
@@ -320,7 +328,8 @@ impl Config {
                 roots
                     .iter()
                     .all(|root| !source.path.starts_with(root) && !root.starts_with(&source.path)),
-                "Папки наблюдения должны быть разными и не могут находиться одна внутри другой"
+                "{}",
+                crate::i18n::text(lang, "err.overlapping_sources")
             );
             roots.push(&source.path);
         }
@@ -328,21 +337,25 @@ impl Config {
         for category in &self.categories {
             ensure!(
                 !category.id.is_empty() && ids.insert(&category.id),
-                "Повторяющийся ID категории"
+                "{}",
+                crate::i18n::text(lang, "err.category_duplicate_id")
             );
             ensure!(
                 !category.name.trim().is_empty(),
-                "У категории должно быть название"
+                "{}",
+                crate::i18n::text(lang, "err.category_empty_name")
             );
             let folder = Path::new(&category.folder);
             if folder.is_absolute() && (category.volume.is_some() || category.device.is_some()) {
                 ensure!(
                     folder.parent().is_some(),
-                    "Нельзя использовать корень диска как папку назначения"
+                    "{}",
+                    crate::i18n::text(lang, "err.category_drive_root")
                 );
                 ensure!(
                     self.watched_folders().all(|source| folder != source.path),
-                    "Папка назначения совпадает с входящей"
+                    "{}",
+                    crate::i18n::text(lang, "err.category_matches_source")
                 );
             } else {
                 relative_destination(&self.root, folder)?;
@@ -352,30 +365,35 @@ impl Config {
         for rule in &self.rules {
             ensure!(
                 !rule.id.is_empty() && rules.insert(&rule.id),
-                "Повторяющийся ID правила"
+                "{}",
+                crate::i18n::text(lang, "err.rule_duplicate_id")
             );
             ensure!(
                 !rule.name.trim().is_empty(),
-                "У правила должно быть название"
+                "{}",
+                crate::i18n::text(lang, "err.rule_empty_name")
             );
             ensure!(
                 ids.contains(&rule.category_id),
-                "Категория правила не существует"
+                "{}",
+                crate::i18n::text(lang, "err.rule_missing_category")
             );
             ensure!(
                 ["move", "suggest"].contains(&rule.action.as_str()),
-                "Неизвестное действие"
+                "{}",
+                crate::i18n::text(lang, "err.rule_unknown_action")
             );
-            rule.condition.validate()?;
+            rule.condition.validate_for(lang)?;
             ensure!(
                 rule.source
                     .as_ref()
                     .is_none_or(|source| source.is_absolute()),
-                "Некорректная папка правила"
+                "{}",
+                crate::i18n::text(lang, "err.rule_invalid_source")
             );
         }
         for exclusion in &self.exclusions {
-            exclusion.validate()?;
+            exclusion.validate_for(lang)?;
         }
         Ok(())
     }
@@ -552,9 +570,35 @@ pub struct Engine {
 fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
+fn unescape_mountinfo(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let mut oct = String::new();
+            for _ in 0..3 {
+                if let Some(d) = chars.next() {
+                    oct.push(d);
+                }
+            }
+            if oct.len() == 3 {
+                if let Ok(code) = u8::from_str_radix(&oct, 8) {
+                    output.push(code as char);
+                    continue;
+                }
+            }
+            output.push('\\');
+            output.push_str(&oct);
+        } else {
+            output.push(ch);
+        }
+    }
+    output
+}
 pub(crate) fn volume_id(path: &Path) -> Result<String> {
     let meta = fs::metadata(path)?;
     let dev = meta.dev();
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let c_path = CString::new(path.as_os_str().as_bytes())?;
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
@@ -565,6 +609,8 @@ pub(crate) fn volume_id(path: &Path) -> Result<String> {
     let minor = (dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12);
     let dev_key = format!("{major}:{minor}");
     if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+        let mut fallback: Option<String> = None;
+        let mut best: Option<(usize, String)> = None;
         for line in mountinfo.lines() {
             let Some((before, after)) = line.split_once(" - ") else {
                 continue;
@@ -576,11 +622,29 @@ pub(crate) fn volume_id(path: &Path) -> Result<String> {
                 let mount_point = left[4];
                 let fstype = right[0];
                 let source = right[1];
-                if fsid != 0 {
-                    return Ok(format!("fsid:{fstype}:{fsid:x}:{root}"));
+                let value = if fsid != 0 {
+                    format!("fsid:{fstype}:{fsid:x}:{root}")
+                } else {
+                    format!("mount:{fstype}:{source}:{mount_point}:{root}")
+                };
+                if fallback.is_none() {
+                    fallback = Some(value.clone());
                 }
-                return Ok(format!("mount:{fstype}:{source}:{mount_point}:{root}"));
+                let unescaped = unescape_mountinfo(mount_point);
+                let mp = Path::new(&unescaped);
+                if canonical.starts_with(mp) {
+                    let len = unescaped.len();
+                    if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                        best = Some((len, value));
+                    }
+                }
             }
+        }
+        if let Some((_, value)) = best {
+            return Ok(value);
+        }
+        if let Some(value) = fallback {
+            return Ok(value);
         }
     }
     if fsid != 0 {
@@ -654,42 +718,48 @@ fn temporary(path: &Path) -> bool {
     .any(|e| name.ends_with(e))
 }
 fn relative_destination<'a>(root: &Path, input: &'a Path) -> Result<&'a Path> {
+    let lang = crate::i18n::configured_language();
     let relative = if input.is_absolute() {
         input
             .strip_prefix(root)
-            .context("В первой версии назначение должно находиться внутри выбранной папки")?
+            .context(crate::i18n::text(lang, "err.destination_inside_root"))?
     } else {
         input
     };
     ensure!(
         relative.components().next().is_some(),
-        "Выберите подпапку назначения"
+        "{}",
+        crate::i18n::text(lang, "err.destination_subfolder")
     );
     ensure!(
         relative
             .components()
             .all(|part| matches!(part, Component::Normal(_))),
-        "Недопустимый путь назначения"
+        "{}",
+        crate::i18n::text(lang, "err.destination_invalid")
     );
     Ok(relative)
 }
 fn safe_destination(root: &Path, input: &Path, create: bool) -> Result<PathBuf> {
+    let lang = crate::i18n::configured_language();
     let relative = relative_destination(root, input)?;
     let mut path = root.to_path_buf();
     for part in relative.components() {
         let Component::Normal(name) = part else {
-            bail!("Недопустимый путь назначения")
+            bail!("{}", crate::i18n::text(lang, "err.destination_invalid"))
         };
         path.push(name);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
                 ensure!(
                     meta.is_dir() && !meta.file_type().is_symlink(),
-                    "Путь назначения содержит ссылку или файл"
+                    "{}",
+                    crate::i18n::text(lang, "err.destination_symlink_or_file")
                 );
                 ensure!(
                     meta.dev() == fs::metadata(root)?.dev(),
-                    "Перенос между дисками появится на третьем этапе"
+                    "{}",
+                    crate::i18n::text(lang, "err.destination_other_drive")
                 );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -724,7 +794,18 @@ pub(super) fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> 
         )
     };
     if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+        ) {
+            if present(destination) {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST).into());
+            }
+            fs::rename(source, destination)?;
+        } else {
+            return Err(error.into());
+        }
     }
     destination_parent.sync_all()?;
     source_parent.sync_all()?;
@@ -769,6 +850,7 @@ impl Engine {
         Ok(engine)
     }
     fn open(config_directory: &Path, state: &Path) -> Result<Self> {
+        let startup_lang = crate::i18n::configured_language();
         fs::create_dir_all(config_directory)?;
         fs::create_dir_all(state)?;
         let lock = OpenOptions::new()
@@ -778,19 +860,21 @@ impl Engine {
             .truncate(false)
             .open(state.join("instance.lock"))?;
         lock.try_lock_exclusive()
-            .context("Приложение уже запущено")?;
+            .context(crate::i18n::text(startup_lang, "err.already_running"))?;
         let config_path = config_directory.join("settings.json");
         let first_run = !config_path.exists();
         let config: Config = if first_run {
             Config::initial()
         } else {
             serde_json::from_slice(&fs::read(&config_path)?)
-                .context("Настройки повреждены; исходный файл сохранён")?
+                .context(crate::i18n::text(startup_lang, "err.corrupt_settings"))?
         };
         let first_run = first_run || !config.setup_complete;
         let db = Connection::open(state.join("history.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, source BLOB NOT NULL, destination BLOB NOT NULL, snapshot TEXT NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS operations_state ON operations(state);
             CREATE TABLE IF NOT EXISTS manual_only(path BLOB PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS deferred(path BLOB PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS existing_files(root BLOB NOT NULL, path BLOB NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(root,path));
@@ -937,6 +1021,54 @@ impl Engine {
         self.first_run = false;
         self.pending.clear();
         self.preview = None;
+        self.prune_unwatched_entries()?;
+        Ok(())
+    }
+    fn prune_unwatched_entries(&mut self) -> Result<()> {
+        let watched: HashSet<PathBuf> = self
+            .config
+            .watched_folders()
+            .map(|source| source.path)
+            .collect();
+        self.directories
+            .retain(|path| path.parent().is_some_and(|parent| watched.contains(parent)));
+        for table in ["deferred", "manual_only"] {
+            let stale = self
+                .db
+                .prepare(&format!("SELECT path FROM {table}"))?
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|raw| {
+                    let path = from_bytes(raw.clone());
+                    !path.parent().is_some_and(|parent| watched.contains(parent))
+                })
+                .collect::<Vec<_>>();
+            if !stale.is_empty() {
+                let mut delete = self
+                    .db
+                    .prepare(&format!("DELETE FROM {table} WHERE path=?1"))?;
+                for raw in stale {
+                    delete.execute([raw])?;
+                }
+            }
+        }
+        let stale_roots = self
+            .db
+            .prepare("SELECT DISTINCT root FROM existing_files")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|raw| !watched.contains(&from_bytes(raw.clone())))
+            .collect::<Vec<_>>();
+        if !stale_roots.is_empty() {
+            let mut delete = self
+                .db
+                .prepare("DELETE FROM existing_files WHERE root=?1")?;
+            for raw in stale_roots {
+                delete.execute([raw])?;
+            }
+        }
         Ok(())
     }
     fn external_volume(
@@ -1093,16 +1225,23 @@ impl Engine {
     }
     fn write_settings(&self, config: &Config) -> Result<()> {
         let temporary = self.config_path.with_extension("json.new");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&serde_json::to_vec_pretty(config)?)?;
-        file.sync_all()?;
-        fs::rename(&temporary, &self.config_path)?;
+        let result = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(&serde_json::to_vec_pretty(config)?)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &self.config_path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return result;
+        }
         sync_dir(self.config_path.parent().unwrap())?;
         Ok(())
     }
@@ -1153,7 +1292,7 @@ impl Engine {
         self.prune_missing_entries(&source.path, &paths)?;
         let source_volume = volume_id(&source.path)?;
         let origins_db = download_origin::open_readonly(&self.state_directory);
-        let subtitle_groups = self.subtitle_catalog(&paths);
+        let subtitle_groups = self.subtitle_catalog(&paths, origins_db.as_ref());
         let start = self.queue.len();
         for path in paths {
             let meta = match fs::symlink_metadata(&path) {
@@ -1246,7 +1385,7 @@ impl Engine {
             if decision.is_some_and(|(rule, _)| rule.seasons) && media::video(&path) {
                 if let Some(season) = media::season(&path) {
                     let folder_name =
-                        crate::i18n::format(lang, "season.folder", &[("season", season.into())]);
+                        crate::i18n::format(lang, "season.folder", &[("season", season)]);
                     destination = Path::new(&destination)
                         .join(folder_name)
                         .to_string_lossy()
@@ -1274,7 +1413,7 @@ impl Engine {
                 reason = crate::i18n::text(lang, "reason.bundle_dir");
                 action = "suggest".into();
             }
-            if season_missing {
+            if season_missing && !directory && !existing {
                 reason = crate::i18n::text(lang, "reason.season_missing");
             }
             let snapshot = if stable {
@@ -1319,16 +1458,30 @@ impl Engine {
         self.attach_subtitles(start, subtitle_groups);
         Ok(())
     }
-    fn subtitle_catalog(&self, paths: &[PathBuf]) -> media::Subtitles {
+    fn subtitle_catalog(
+        &self,
+        paths: &[PathBuf],
+        origins_db: Option<&Connection>,
+    ) -> media::Subtitles {
         let candidates = paths
             .iter()
             .filter(|path| {
-                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-                    && !self
-                        .config
-                        .exclusions
-                        .iter()
-                        .any(|condition| condition.matches(path))
+                let Ok(metadata) = fs::symlink_metadata(path) else {
+                    return false;
+                };
+                if !metadata.is_file() {
+                    return false;
+                }
+                let origin_host = origins_db.and_then(|db| {
+                    let (page, file) =
+                        download_origin::origin_for_file(db, path, &Stamp::of(&metadata))?;
+                    download_origin::url_host(&page).or_else(|| download_origin::url_host(&file))
+                });
+                !self
+                    .config
+                    .exclusions
+                    .iter()
+                    .any(|condition| condition.matches_with_origin(path, origin_host.as_deref()))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1621,6 +1774,7 @@ impl Engine {
             "UPDATE operations SET state=?2,message=?3,snapshot=?4 WHERE id=?1",
             params![id, state, message, after_json],
         )?;
+        transaction.execute("DELETE FROM copies WHERE operation=?1", [id])?;
         if !before.directory {
             transaction.execute(
                 "INSERT INTO origin_transfers(source,destination,hash,before,after) VALUES(?1,?2,?3,?4,?5)",
@@ -1648,7 +1802,12 @@ impl Engine {
                 self.recover_copy(id, direction, old, new, &snapshot)?
             {
                 if let (true, Some(current)) = (done, current.as_ref()) {
-                    let _ = download_origin::carry_in(&self.state_directory, &snapshot, current);
+                    let _ = download_origin::carry_in(
+                        &self.state_directory,
+                        &snapshot,
+                        current,
+                        Some(new),
+                    );
                     self.finish_transfer(id, old, new, &snapshot, current, completed, &message)?;
                     continue;
                 }
@@ -1693,6 +1852,12 @@ impl Engine {
             }
             if new_state == completed {
                 let current = current.context("Не найден результат восстановленного переноса")?;
+                let _ = download_origin::carry_in(
+                    &self.state_directory,
+                    &snapshot,
+                    &current,
+                    Some(new),
+                );
                 self.finish_transfer(id, old, new, &snapshot, &current, completed, message)?;
                 continue;
             }
@@ -1789,6 +1954,7 @@ impl Engine {
                     ))?;
                     return Err(error);
                 }
+                self.scan_at(Instant::now())?;
                 self.message = crate::i18n::text(
                     lang,
                     if enabled {
@@ -1808,7 +1974,7 @@ impl Engine {
             }
             "test" => {
                 let condition: Condition = serde_json::from_value(request["condition"].clone())?;
-                condition.validate()?;
+                condition.validate_for(lang)?;
                 let scope: Option<PathBuf> = serde_json::from_value(request["source"].clone())?;
                 let multiple = !self.config.sources.is_empty();
                 let origins_db = download_origin::open_readonly(&self.state_directory);
@@ -1860,8 +2026,14 @@ impl Engine {
                 );
             }
             "plan_move" => {
-                let items = request["items"].as_array().context("Не выбраны файлы")?;
-                ensure!(!items.is_empty(), "Не выбраны файлы");
+                let items = request["items"]
+                    .as_array()
+                    .context(crate::i18n::text(lang, "err.no_files_selected"))?;
+                ensure!(
+                    !items.is_empty(),
+                    "{}",
+                    crate::i18n::text(lang, "err.no_files_selected")
+                );
                 self.preview = None;
                 let bundle = request["bundle"] == true;
                 let mut reserved = HashSet::new();
@@ -1927,8 +2099,12 @@ impl Engine {
                 let plan = self
                     .preview
                     .take()
-                    .context("Предпросмотр устарел. Проверьте пути заново")?;
-                ensure!(request["id"] == plan.id, "Предпросмотр устарел");
+                    .context(crate::i18n::text(lang, "err.preview_stale"))?;
+                ensure!(
+                    request["id"] == plan.id,
+                    "{}",
+                    crate::i18n::text(lang, "err.preview_stale")
+                );
                 let batch = self.new_batch()?;
                 let mut failures = Vec::new();
                 let mut moved = 0;
@@ -2035,11 +2211,34 @@ impl Engine {
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 } else {
-                    vec![request["id"].as_str().context("Нет ID")?.to_owned()]
+                    vec![request["id"]
+                        .as_str()
+                        .context(crate::i18n::text(lang, "err.no_files_selected"))?
+                        .to_owned()]
                 };
-                ensure!(!ids.is_empty(), "Не выбраны файлы");
-                let trashed = self.trash_items(&ids)?;
+                ensure!(
+                    !ids.is_empty(),
+                    "{}",
+                    crate::i18n::text(lang, "err.no_files_selected")
+                );
+                let (trashed, error) = self.trash_items(&ids);
                 self.scan_at(Instant::now())?;
+                if let Some(error) = error {
+                    if trashed > 0 {
+                        bail!(
+                            "{}",
+                            crate::i18n::format(
+                                lang,
+                                "notice.trash_partial",
+                                &[
+                                    ("count", trashed.to_string()),
+                                    ("error", format!("{error:#}")),
+                                ],
+                            )
+                        );
+                    }
+                    return Err(error);
+                }
                 self.message =
                     crate::i18n::format(lang, "notice.trashed", &[("count", trashed.to_string())]);
             }
@@ -2051,7 +2250,8 @@ impl Engine {
                 let path = Path::new(request["path"].as_str().context("Нет файла")?);
                 ensure!(
                     fs::metadata(path)?.len() <= 2_000_000,
-                    "Файл настроек слишком большой"
+                    "{}",
+                    crate::i18n::text(lang, "err.settings_too_large")
                 );
                 let mut config: Config = serde_json::from_slice(&fs::read(path)?)?;
                 config.mode = manual_mode();
@@ -2072,7 +2272,7 @@ impl Engine {
                     .create_new(true)
                     .mode(0o600)
                     .open(path)
-                    .context("Экспорт требует нового имени файла")?;
+                    .context(crate::i18n::text(lang, "err.export_exists"))?;
                 file.write_all(&serde_json::to_vec_pretty(&self.config)?)?;
                 file.sync_all()?;
                 self.message = crate::i18n::text(lang, "notice.settings_exported");
@@ -3146,5 +3346,172 @@ mod tests {
         assert_eq!(applied["error"], "");
         assert!(expected.is_file());
         assert!(!file.exists());
+    }
+    #[test]
+    fn trash_rejects_unready_file_without_deleting() {
+        let (_temp, mut engine) = fixture();
+        let file = engine.config.root.join("fresh.bin");
+        fs::write(&file, b"still downloading").unwrap();
+        engine.scan_at(Instant::now()).unwrap();
+        let token = engine.queue[0]["id"].as_str().unwrap().to_owned();
+        let reply = command(&mut engine, json!({"op": "trash", "ids": [token]}));
+        assert!(!reply["error"].as_str().unwrap().is_empty());
+        assert!(file.is_file());
+    }
+    #[test]
+    fn set_autostart_preserves_queue_and_pending() {
+        let (_temp, mut engine) = fixture();
+        let file = engine.config.root.join("note.txt");
+        fs::write(&file, b"hello").unwrap();
+        let _ = ready(&mut engine);
+        let reply = command(&mut engine, json!({"op": "set_autostart", "enabled": true}));
+        assert_eq!(reply["error"], "");
+        assert_eq!(reply["queue"].as_array().unwrap().len(), 1);
+        assert!(!engine.pending.is_empty());
+        let off = command(
+            &mut engine,
+            json!({"op": "set_autostart", "enabled": false}),
+        );
+        assert_eq!(off["error"], "");
+        assert_eq!(off["queue"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn domain_exclusion_on_subtitle_does_not_block_video_move() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let video = root.join("Show.S01E01.mkv");
+        let sub = root.join("Show.S01E01.ru.srt");
+        fs::write(&video, b"video data").unwrap();
+        fs::write(&sub, b"subtitle data").unwrap();
+
+        let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let sub_snap = Snapshot::read(&sub).unwrap();
+        let s = sub_snap.stamp;
+        db.execute(
+            "INSERT INTO download_origins VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                s.dev.to_string(),
+                s.ino.to_string(),
+                s.size,
+                s.mtime,
+                s.mtime_ns,
+                s.ctime,
+                s.ctime_ns,
+                sub_snap.hash,
+                "https://ignored-subs.example/sub",
+                "https://ignored-subs.example/Show.S01E01.ru.srt"
+            ],
+        )
+        .unwrap();
+        drop(db);
+
+        let mut config = engine.config.clone();
+        config.exclusions.push(Condition {
+            extensions: vec!["srt".into()],
+            pattern: String::new(),
+            domain: "ignored-subs.example".into(),
+        });
+        config.rules.insert(
+            0,
+            Rule {
+                id: "videos".into(),
+                name: "Videos".into(),
+                condition: Condition {
+                    extensions: vec!["mkv".into()],
+                    pattern: String::new(),
+                    domain: String::new(),
+                },
+                category_id: "pictures".into(),
+                action: "move".into(),
+                active: true,
+                source: None,
+                seasons: false,
+            },
+        );
+        let saved = command(&mut engine, json!({"op": "save", "config": config}));
+        assert_eq!(saved["error"], "");
+        let now = Instant::now();
+        engine.scan_at(now).unwrap();
+        engine.scan_at(now + Duration::from_secs(61)).unwrap();
+        assert_eq!(engine.queue.len(), 1);
+        assert_eq!(engine.queue[0]["name"], "Show.S01E01.mkv");
+        assert_eq!(engine.queue[0]["ready"], true);
+        let token = engine.queue[0]["id"].as_str().unwrap().to_owned();
+        let plan = command(
+            &mut engine,
+            json!({"op": "plan_move", "items": [{"id": token, "folder": "Картинки"}]}),
+        );
+        assert_eq!(plan["error"], "");
+        let applied = command(
+            &mut engine,
+            json!({"op": "apply_move", "id": plan["plan"]["id"]}),
+        );
+        assert_eq!(applied["error"], "");
+        assert!(root.join("Картинки/Show.S01E01.mkv").is_file());
+        assert!(sub.is_file());
+    }
+    #[test]
+    fn carry_in_preserves_hidden_and_location_metadata_after_move() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join("clip.png");
+        fs::write(&file, b"png payload").unwrap();
+        let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let snap = Snapshot::read(&file).unwrap();
+        let s = snap.stamp;
+        db.execute(
+            "INSERT INTO download_origins VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                s.dev.to_string(),
+                s.ino.to_string(),
+                s.size,
+                s.mtime,
+                s.mtime_ns,
+                s.ctime,
+                s.ctime_ns,
+                snap.hash,
+                "https://example.org/gallery",
+                "https://example.org/clip.png"
+            ],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO download_locations VALUES(?1,?2)",
+            params![id, bytes(&file)],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO download_titles VALUES(?1,?2)",
+            params![id, "Gallery clip"],
+        )
+        .unwrap();
+        db.execute("INSERT INTO download_hidden VALUES(?1)", params![id])
+            .unwrap();
+        drop(db);
+
+        let token = ready(&mut engine);
+        let plan = command(
+            &mut engine,
+            json!({"op": "plan_move", "items": [{"id": token, "folder": "Картинки"}]}),
+        );
+        let applied = command(
+            &mut engine,
+            json!({"op": "apply_move", "id": plan["plan"]["id"]}),
+        );
+        assert_eq!(applied["error"], "");
+        let moved = root.join("Картинки/clip.png");
+        assert!(moved.is_file());
+
+        let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
+        let moved_snap = Snapshot::read(&moved).unwrap();
+        let title = download_origin::title_for_file(&db, &moved, &moved_snap.stamp);
+        assert_eq!(title.as_deref(), Some("Gallery clip"));
+        let hidden_rows: i64 = db
+            .query_row("SELECT count(*) FROM download_hidden", [], |row| row.get(0))
+            .unwrap();
+        assert!(hidden_rows >= 1);
     }
 }

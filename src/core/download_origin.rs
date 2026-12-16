@@ -93,6 +93,21 @@ pub(super) fn origin_for_file(
             return Some((web_url(&link.page), web_url(&link.file)));
         }
     }
+    if let Ok((page, file)) = db.query_row(
+        "SELECT page,url FROM download_origins
+         WHERE device=?1 AND inode=?2 AND size=?3 AND mtime=?4 AND ns=?5
+         ORDER BY rowid DESC LIMIT 1",
+        params![
+            stamp.dev.to_string(),
+            stamp.ino.to_string(),
+            stamp.size,
+            stamp.mtime,
+            stamp.mtime_ns
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ) {
+        return Some((web_url(&page), web_url(&file)));
+    }
     db.query_row(
         "SELECT o.page,o.url FROM download_locations l
          JOIN download_origins o ON o.rowid=l.origin
@@ -142,17 +157,14 @@ pub(super) fn title_for_file(db: &Connection, path: &Path, stamp: &Stamp) -> Opt
     if let Ok(title) = db.query_row(
         "SELECT t.title FROM download_origins o
          JOIN download_titles t ON t.origin=o.rowid
-         WHERE o.device=?1 AND o.inode=?2 AND o.size=?3
-           AND o.mtime=?4 AND o.ns=?5 AND o.ctime=?6 AND o.cns=?7
+         WHERE o.device=?1 AND o.inode=?2 AND o.size=?3 AND o.mtime=?4 AND o.ns=?5
          ORDER BY o.rowid DESC LIMIT 1",
         params![
             stamp.dev.to_string(),
             stamp.ino.to_string(),
             stamp.size,
             stamp.mtime,
-            stamp.mtime_ns,
-            stamp.ctime,
-            stamp.ctime_ns
+            stamp.mtime_ns
         ],
         |row| row.get::<_, String>(0),
     ) {
@@ -204,6 +216,21 @@ fn extract_numeric_id(stem: &str) -> Option<String> {
     (digits.len() >= 5 && digits.chars().all(|ch| ch.is_ascii_digit())).then(|| digits.to_owned())
 }
 
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
 fn sanitize_filename_title(raw: &str) -> String {
     let mut text = clean_stored_title(raw);
     for marker in [
@@ -220,21 +247,28 @@ fn sanitize_filename_title(raw: &str) -> String {
             text = text.chars().take(prefix_chars).collect();
         }
     }
-    if let Some(start) = text.find('[') {
-        if let Some(end_rel) = text[start..].find(']') {
-            let inside = text[start + 1..start + end_rel].to_lowercase();
-            if inside.contains(" из ") {
-                let mut combined = String::new();
-                combined.push_str(text[..start].trim_end());
-                let tail = text[start + end_rel + 1..].trim_start();
-                if !tail.is_empty() {
-                    if !combined.is_empty() {
-                        combined.push(' ');
-                    }
-                    combined.push_str(tail);
+    let mut search_from = 0;
+    while let Some(rel_start) = text[search_from..].find('[') {
+        let start = search_from + rel_start;
+        let Some(rel_end) = text[start..].find(']') else {
+            break;
+        };
+        let end = start + rel_end;
+        let inside = text[start + 1..end].to_lowercase();
+        if inside.contains(" из ") {
+            let mut combined = String::new();
+            combined.push_str(text[..start].trim_end());
+            let tail = text[end + 1..].trim_start();
+            if !tail.is_empty() {
+                if !combined.is_empty() {
+                    combined.push(' ');
                 }
-                text = combined;
+                combined.push_str(tail);
             }
+            text = combined;
+            search_from = 0;
+        } else {
+            search_from = end + 1;
         }
     }
     let replaced = text
@@ -247,12 +281,28 @@ fn sanitize_filename_title(raw: &str) -> String {
         .collect::<String>();
     let collapsed = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
-    trimmed
-        .chars()
-        .take(120)
-        .collect::<String>()
-        .trim_end()
-        .to_owned()
+    truncate_utf8_bytes(trimmed, 160).trim_end().to_owned()
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 fn has_episode_marker(title: &str) -> bool {
@@ -267,16 +317,38 @@ fn has_episode_marker(title: &str) -> bool {
         "ova",
         "ова",
     ] {
-        if lower.contains(word) {
+        if contains_word(&lower, word) {
             return true;
         }
     }
-    let bytes = lower.as_bytes();
-    bytes.windows(4).any(|w| {
-        w[0] == b's'
-            && w[1].is_ascii_digit()
-            && (w[2] == b'e' || (w[2].is_ascii_digit() && w[3] == b'e'))
-    })
+    let chars: Vec<char> = lower.chars().collect();
+    for i in 0..chars.len() {
+        if chars[i] != 's' {
+            continue;
+        }
+        if i > 0 && chars[i - 1].is_alphanumeric() {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut s_digits = 0;
+        while j < chars.len() && chars[j].is_ascii_digit() && s_digits < 2 {
+            j += 1;
+            s_digits += 1;
+        }
+        if s_digits == 0 || j >= chars.len() || chars[j] != 'e' {
+            continue;
+        }
+        j += 1;
+        let mut e_digits = 0;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+            e_digits += 1;
+        }
+        if e_digits > 0 && (j == chars.len() || !chars[j].is_alphanumeric()) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn numeric_renamed_filename(
@@ -320,6 +392,7 @@ pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS download_origin_page ON download_origins(page);
         CREATE TABLE IF NOT EXISTS download_locations (
             origin INTEGER PRIMARY KEY, path BLOB NOT NULL);
+        CREATE INDEX IF NOT EXISTS download_locations_path ON download_locations(path);
         CREATE TABLE IF NOT EXISTS download_titles (
             origin INTEGER PRIMARY KEY, title TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS download_hidden (
@@ -399,21 +472,84 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn rename_numeric_enabled() -> bool {
-    let Some(path) = dirs::config_dir().map(|dir| dir.join("downloads-triage/settings.json"))
-    else {
-        return true;
+fn can_instant_rename_with_settings(path: &Path, settings: Option<&serde_json::Value>) -> bool {
+    let Some(value) = settings else {
+        return false;
     };
-    let Ok(bytes) = fs::read(path) else {
-        return true;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return true;
-    };
-    value
+    let rename_enabled = value
         .get("rename_numeric_from_page")
         .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    if !rename_enabled {
+        return false;
+    }
+    if value.get("mode").and_then(serde_json::Value::as_str) != Some("automatic") {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let in_auto_root = value
+        .get("root_automatic")
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(true)
+        && value
+            .get("root")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|root| {
+                let root = Path::new(root);
+                root == parent || root.canonicalize().is_ok_and(|canon| canon == parent)
+            });
+    let in_auto_source = value
+        .get("sources")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|sources| {
+            sources.iter().any(|entry| {
+                entry
+                    .get("automatic")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    && entry
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|source| {
+                            let source = Path::new(source);
+                            source == parent
+                                || source.canonicalize().is_ok_and(|canon| canon == parent)
+                        })
+            })
+        });
+    if !in_auto_root && !in_auto_source {
+        return false;
+    }
+    if super::media::video(path) {
+        if let Ok(entries) = fs::read_dir(parent) {
+            let siblings = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>();
+            let catalog = super::media::subtitles(&siblings);
+            if catalog.files.contains_key(path) || catalog.ambiguous.contains(path) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn can_instant_rename(path: &Path) -> bool {
+    let Some(settings_path) =
+        dirs::config_dir().map(|dir| dir.join("downloads-triage/settings.json"))
+    else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(settings_path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    can_instant_rename_with_settings(path, Some(&value))
 }
 
 fn maybe_rename_in_place(path: &Path, title: &str) -> Option<PathBuf> {
@@ -458,7 +594,7 @@ pub(crate) fn record(
         "{}",
         crate::i18n::text(lang, "err.origin_not_absolute")
     );
-    let mut path = path
+    let path = path
         .canonicalize()
         .with_context(|| crate::i18n::text(lang, "err.origin_moved"))?;
     let metadata = fs::symlink_metadata(&path)?;
@@ -485,22 +621,11 @@ pub(crate) fn record(
         crate::i18n::text(lang, "err.origins_disabled")
     );
     let clean_title = clean_stored_title(title);
-    if !clean_title.is_empty() && rename_numeric_enabled() {
-        if let Some(renamed_path) = maybe_rename_in_place(&path, &clean_title) {
-            if let Ok(new_meta) = fs::symlink_metadata(&renamed_path) {
-                let new_stamp = Stamp::of(&new_meta);
-                if new_stamp.ino == snapshot.stamp.ino && new_stamp.size == snapshot.stamp.size {
-                    snapshot.stamp = new_stamp;
-                    path = renamed_path;
-                }
-            }
-        }
-    }
     let mut db = database()?;
     let transaction = db.transaction()?;
     let origin = save(&transaction, &snapshot, &links)?;
     transaction.execute(
-        "INSERT OR IGNORE INTO download_locations(origin,path) VALUES(?1,?2)",
+        "INSERT OR REPLACE INTO download_locations(origin,path) VALUES(?1,?2)",
         params![origin, bytes(&path)],
     )?;
     if !clean_title.is_empty() {
@@ -510,16 +635,96 @@ pub(crate) fn record(
         )?;
     }
     transaction.commit()?;
+
+    if !clean_title.is_empty() && can_instant_rename(&path) {
+        if let Some(renamed_path) = maybe_rename_in_place(&path, &clean_title) {
+            if let Ok(new_meta) = fs::symlink_metadata(&renamed_path) {
+                let new_stamp = Stamp::of(&new_meta);
+                if new_stamp.ino == snapshot.stamp.ino && new_stamp.size == snapshot.stamp.size {
+                    snapshot.stamp = new_stamp;
+                    if let Ok(tx) = db.transaction() {
+                        let updated = tx.execute(
+                            "UPDATE OR IGNORE download_origins
+                             SET ctime=?1, cns=?2 WHERE rowid=?3",
+                            params![snapshot.stamp.ctime, snapshot.stamp.ctime_ns, origin],
+                        );
+                        let _ = tx.execute(
+                            "INSERT OR REPLACE INTO download_locations(origin,path) VALUES(?1,?2)",
+                            params![origin, bytes(&renamed_path)],
+                        );
+                        if updated.is_ok() {
+                            let _ = tx.commit();
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-pub(super) fn carry_in(state_directory: &Path, source: &Snapshot, target: &Snapshot) -> Result<()> {
+fn carry_metadata(db: &Connection, source_id: i64, target_id: i64, target_path: Option<&Path>) {
+    if let Some(path) = target_path {
+        let _ = db.execute(
+            "INSERT OR REPLACE INTO download_locations(origin,path) VALUES(?1,?2)",
+            params![target_id, bytes(path)],
+        );
+    }
+    let _ = db.execute(
+        "INSERT OR IGNORE INTO download_titles(origin,title)
+         SELECT ?1, title FROM download_titles WHERE origin=?2",
+        params![target_id, source_id],
+    );
+    let _ = db.execute(
+        "INSERT OR IGNORE INTO download_hidden(origin)
+         SELECT ?1 FROM download_hidden WHERE origin=?2",
+        params![target_id, source_id],
+    );
+}
+
+fn saved_with_ids(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<(i64, Links)>> {
+    let s = &snapshot.stamp;
+    let mut statement = db.prepare(
+        "SELECT rowid,page,url FROM download_origins WHERE size=?1 AND hash=?2 AND
+        (NOT ?3 OR (device=?4 AND inode=?5 AND mtime=?6 AND ns=?7))
+        ORDER BY rowid DESC",
+    )?;
+    let rows = statement.query_map(
+        params![
+            s.size,
+            snapshot.hash,
+            exact,
+            s.dev.to_string(),
+            s.ino.to_string(),
+            s.mtime,
+            s.mtime_ns
+        ],
+        |row| {
+            Ok((
+                row.get(0)?,
+                Links {
+                    page: row.get(1)?,
+                    file: row.get(2)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn carry_in(
+    state_directory: &Path,
+    source: &Snapshot,
+    target: &Snapshot,
+    target_path: Option<&Path>,
+) -> Result<()> {
     if !source.directory
         && crate::browser_bridge::path_exists(&state_directory.join("download-origins.sqlite3"))?
     {
         let db = database_in(state_directory)?;
-        for links in saved(&db, source, true)? {
-            save(&db, target, &links)?;
+        for (source_id, links) in saved_with_ids(&db, source, true)? {
+            let target_id = save(&db, target, &links)?;
+            carry_metadata(&db, source_id, target_id, target_path);
         }
     }
     Ok(())
@@ -543,10 +748,12 @@ fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
         )?
     {
         let snapshot = Snapshot::read(path)?;
-        known = saved(db, &snapshot, true)?;
-        if let [links] = known.as_slice() {
-            save(db, &snapshot, links)?;
+        let exact = saved_with_ids(db, &snapshot, true)?;
+        if let [(source_id, links)] = exact.as_slice() {
+            let target_id = save(db, &snapshot, links)?;
+            carry_metadata(db, *source_id, target_id, Some(path));
         }
+        known = exact.into_iter().map(|(_, links)| links).collect();
         if known.is_empty() {
             known = saved(db, &snapshot, false)?;
         }
@@ -758,5 +965,22 @@ mod tests {
         let renamed_second = maybe_rename_in_place(&second, "Аниме — 1 серия").unwrap();
         assert_eq!(renamed_second, dir.path().join("Аниме — 1 серия (2).mp4"));
         assert!(!second.exists() && renamed_second.is_file());
+
+        // Word-boundary check: "Новая" contains "ова" but is NOT an OVA marker
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_133337474.mp4"),
+                "[TV-2] Новая жизнь в другом мире [1-12 из 12]",
+                &[],
+            )
+            .unwrap(),
+            "[TV-2] Новая жизнь в другом мире [133337474].mp4"
+        );
+        // UTF-8 byte cap <= 255 NAME_MAX even for 120+ Cyrillic chars
+        let long_cyrillic = "Оченьдлинноеназваниеанимепроперерождение".repeat(5);
+        let renamed_long =
+            numeric_renamed_filename(Path::new("/tmp/_133337474.mp4"), &long_cyrillic, &[])
+                .unwrap();
+        assert!(renamed_long.to_string_lossy().len() <= 200);
     }
 }
