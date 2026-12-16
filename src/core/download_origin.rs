@@ -978,12 +978,9 @@ mod tests {
         );
         // UTF-8 byte cap <= 255 NAME_MAX even for 120+ Cyrillic chars
         let long_cyrillic = "Оченьдлинноеназваниеанимепроперерождение".repeat(5);
-        let renamed_long = numeric_renamed_filename(
-            Path::new("/tmp/_133337474.mp4"),
-            &long_cyrillic,
-            &[],
-        )
-        .unwrap();
+        let renamed_long =
+            numeric_renamed_filename(Path::new("/tmp/_133337474.mp4"), &long_cyrillic, &[])
+                .unwrap();
         assert!(renamed_long.to_string_lossy().len() <= 200);
     }
 }
