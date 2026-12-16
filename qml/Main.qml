@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import Qt.labs.folderlistmodel // Needed so linuxdeploy-plugin-qt bundles FolderDialog/FileDialog fallback
 import net.skyarse.DownloadsTriage
 
 ApplicationWindow {
