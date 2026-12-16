@@ -64,7 +64,7 @@ Item {
                 if (reply.request_id != null) host.windowBusy = false
                 if (host.confirmOnOpen && reply.operation === "init") {
                     host.confirmOnOpen = false
-                    worker.sendWindow('{"window_action":"toggle"}')
+                    if (!reply.first_run) worker.sendWindow('{"window_action":"toggle"}')
                 }
                 if (host.lifecycleTest && reply.operation === "init") {
                     ++host.testOpens
@@ -78,7 +78,7 @@ Item {
         }
     }
     Timer {
-        interval: 50
+        interval: host.windowActive ? 50 : 1000
         running: true
         repeat: true
         onTriggered: {
@@ -114,7 +114,11 @@ Item {
             Platform.MenuItem { text: host.tr("tray.open_queue"); onTriggered: host.openQueue() }
             Platform.MenuItem { text: host.tr("tray.open_downloads"); enabled: host.configured; onTriggered: Qt.openUrlExternally("file://" + host.root.split("/").map(encodeURIComponent).join("/")) }
             Platform.MenuSeparator {}
-            Platform.MenuItem { text: host.tr(host.mode === "automatic" ? "tray.pause" : "tray.resume"); enabled: host.configured && (!host.windowBusy || host.mode === "automatic"); onTriggered: host.toggleMode() }
+            Platform.MenuItem {
+                text: host.tr(host.mode === "automatic" ? "tray.pause" : host.mode === "manual" ? "mode.btn.enable_auto" : "tray.resume")
+                enabled: host.configured && (!host.windowBusy || host.mode === "automatic")
+                onTriggered: host.toggleMode()
+            }
             Platform.MenuSeparator {}
             Platform.MenuItem { text: host.tr("tray.quit"); onTriggered: Qt.quit() }
         }

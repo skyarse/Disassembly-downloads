@@ -17,6 +17,7 @@ if [[ -n "${DOWNLOADS_TRIAGE_VERSION:-}" ]]; then
 fi
 python3 scripts/licenses.py
 project="$PWD"
+rm -rf "$project/AppDir"
 (
     # Some appimagetool builds write the zsync file in the working directory.
     cd dist

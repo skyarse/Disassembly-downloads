@@ -12,17 +12,56 @@ pub fn video(path: &Path) -> bool {
     })
 }
 
-pub fn season(path: &Path) -> Option<&str> {
+pub fn season(path: &Path) -> Option<String> {
     let name = path.file_stem()?.to_str()?;
     let bytes = name.as_bytes();
-    for (index, item) in bytes.windows(6).enumerate() {
-        if (index == 0 || !bytes[index - 1].is_ascii_alphanumeric())
-            && item[0].eq_ignore_ascii_case(&b's')
-            && item[1..3].iter().all(u8::is_ascii_digit)
-            && item[3].eq_ignore_ascii_case(&b'e')
-            && item[4..].iter().all(u8::is_ascii_digit)
-        {
-            return name.get(index + 1..index + 3);
+    for i in 0..bytes.len() {
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if bytes[i].eq_ignore_ascii_case(&b's') {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - (i + 1) < 2 {
+                j += 1;
+            }
+            let s_len = j - (i + 1);
+            if s_len == 0 || j >= bytes.len() || !bytes[j].eq_ignore_ascii_case(&b'e') {
+                continue;
+            }
+            let e_start = j + 1;
+            let mut k = e_start;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k > e_start && (k == bytes.len() || !bytes[k].is_ascii_alphanumeric()) {
+                let raw = &name[i + 1..j];
+                return Some(if raw.len() == 1 {
+                    format!("0{raw}")
+                } else {
+                    raw.to_owned()
+                });
+            }
+        }
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 2 {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].eq_ignore_ascii_case(&b'x') {
+                let e_start = j + 1;
+                let mut k = e_start;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k - e_start >= 2 && (k == bytes.len() || !bytes[k].is_ascii_alphanumeric()) {
+                    let raw = &name[i..j];
+                    return Some(if raw.len() == 1 {
+                        format!("0{raw}")
+                    } else {
+                        raw.to_owned()
+                    });
+                }
+            }
         }
     }
     None
@@ -52,14 +91,19 @@ fn subtitle_stem(path: &Path) -> Option<String> {
 fn subtitle_suffix(value: &str) -> bool {
     [
         "ru",
+        "ru-ru",
         "rus",
         "en",
+        "en-us",
+        "en-gb",
         "eng",
         "ja",
         "jpn",
         "uk",
         "ukr",
         "zh",
+        "zh-hans",
+        "zh-hant",
         "zho",
         "chi",
         "ko",
@@ -75,6 +119,13 @@ fn subtitle_suffix(value: &str) -> bool {
         "pt",
         "por",
         "pt-br",
+        "pl",
+        "pol",
+        "tr",
+        "tur",
+        "cc",
+        "full",
+        "dub",
         "forced",
         "default",
         "sdh",
@@ -136,9 +187,12 @@ mod tests {
     #[test]
     fn recognizes_episode_tokens_and_unambiguous_subtitle_names() {
         assert_eq!(
-            season(Path::new("[Release] Название.S02E03.1080p.mkv")),
+            season(Path::new("[Release] Название.S02E03.1080p.mkv")).as_deref(),
             Some("02")
         );
+        assert_eq!(season(Path::new("Show.S1E2.mkv")).as_deref(), Some("01"));
+        assert_eq!(season(Path::new("Show.2x05.mkv")).as_deref(), Some("02"));
+        assert_eq!(season(Path::new("Show.S02E03abc.mkv")), None);
         assert_eq!(season(Path::new("DS02E03.png")), None);
         let paths = [
             "Title.mkv",

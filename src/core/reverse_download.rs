@@ -117,7 +117,7 @@ fn origins(db: &Connection, page: &str) -> Result<Vec<Origin>> {
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
          WHERE (o.page=?1 OR o.page=?2)
            AND NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
-         ORDER BY o.rowid DESC",
+         ORDER BY o.rowid DESC LIMIT 200",
     )?;
     let mut rows = query.query(params![page, canonical_page])?;
     let mut origins = Vec::new();
@@ -284,25 +284,42 @@ fn locate(
     locate_origins(db, history, origins(db, page)?, candidates)
 }
 
+fn hidden_origins(db: &Connection, limit: usize) -> Result<Vec<Origin>> {
+    let mut query = db.prepare(
+        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
+         FROM download_origins o
+         JOIN download_hidden h ON h.origin=o.rowid
+         LEFT JOIN download_locations l ON l.origin=o.rowid
+         ORDER BY o.rowid DESC LIMIT ?1",
+    )?;
+    let mut rows = query.query([limit as i64])?;
+    let mut origins = Vec::new();
+    while let Some(row) = rows.next()? {
+        origins.push(read_origin_row(row)?);
+    }
+    Ok(origins)
+}
+
 fn recent_available(
     db: &Connection,
     history: Option<&Connection>,
     limit: usize,
 ) -> Result<Vec<Located>> {
-    let located = locate_origins(db, history, recent_origins(db, 200)?, &[])?;
     let mut seen_paths = HashSet::new();
     let mut result = Vec::new();
-    for item in located {
-        if !item.available {
-            continue;
-        }
-        let Some(path) = item.path.as_ref() else {
-            continue;
-        };
-        if seen_paths.insert(path.clone()) {
-            result.push(item);
-            if result.len() >= limit {
-                break;
+    for origin in recent_origins(db, 200)? {
+        for item in locate_origins(db, history, vec![origin], &[])? {
+            if !item.available {
+                continue;
+            }
+            let Some(path) = item.path.as_ref() else {
+                continue;
+            };
+            if seen_paths.insert(path.clone()) {
+                result.push(item);
+                if result.len() >= limit {
+                    return Ok(result);
+                }
             }
         }
     }
@@ -372,14 +389,18 @@ fn require_enabled() -> Result<()> {
     Ok(())
 }
 
-fn hidden_count(db: &Connection) -> Result<usize> {
-    let count: i64 = db.query_row(
-        "SELECT COUNT(DISTINCT o.size || ':' || o.hash)
-         FROM download_hidden h JOIN download_origins o ON o.rowid=h.origin",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(count.max(0) as usize)
+fn hidden_count(db: &Connection, history: Option<&Connection>) -> Result<usize> {
+    let mut seen_paths = HashSet::new();
+    for origin in hidden_origins(db, 200)? {
+        for item in locate_origins(db, history, vec![origin], &[])? {
+            if item.available {
+                if let Some(path) = item.path {
+                    seen_paths.insert(path);
+                }
+            }
+        }
+    }
+    Ok(seen_paths.len())
 }
 
 pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads> {
@@ -409,7 +430,7 @@ pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads
         .into_iter()
         .map(to_entry)
         .collect();
-    let hidden_count = hidden_count(&db)?;
+    let hidden_count = hidden_count(&db, history.as_ref())?;
     Ok(PageDownloads {
         files,
         recent,
@@ -443,18 +464,14 @@ pub(crate) fn restore_hidden() -> Result<()> {
     restore_hidden_in(&download_origin::database()?)
 }
 
-pub(crate) fn show(page: &str, id: i64) -> Result<bool> {
+pub(crate) fn show(_page: &str, id: i64) -> Result<bool> {
     require_enabled()?;
     let db = download_origin::database()?;
     let history = history()?;
-    let clean_page = download_origin::web_url(page);
-    let located = if let Some(origin) = origin_by_id(&db, id)? {
-        locate_origins(&db, history.as_ref(), vec![origin], &[])?
-    } else if !clean_page.is_empty() {
-        locate(&db, history.as_ref(), &clean_page, &[])?
-    } else {
-        Vec::new()
+    let Some(origin) = origin_by_id(&db, id)? else {
+        return Ok(false);
     };
+    let located = locate_origins(&db, history.as_ref(), vec![origin], &[])?;
     let Some(path) = located
         .into_iter()
         .find(|file| file.id == id && file.available)
@@ -749,12 +766,12 @@ mod tests {
         assert!(resolved[0].available);
 
         forget_in(&db, episode_id).unwrap();
-        assert_eq!(hidden_count(&db).unwrap(), 1);
+        assert_eq!(hidden_count(&db, Some(&history)).unwrap(), 1);
         assert!(recent_available(&db, Some(&history), 10)
             .unwrap()
             .is_empty());
         restore_hidden_in(&db).unwrap();
-        assert_eq!(hidden_count(&db).unwrap(), 0);
+        assert_eq!(hidden_count(&db, Some(&history)).unwrap(), 0);
         assert_eq!(recent_available(&db, Some(&history), 10).unwrap().len(), 1);
     }
 }

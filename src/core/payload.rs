@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
-    io,
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
@@ -112,21 +112,30 @@ pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir_all(path)
 }
 
-fn copy_regular(source: &Path, mut target: File) -> Result<()> {
+fn copy_regular(source: &Path, mut target: File) -> Result<String> {
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)?;
     let before = source.metadata()?;
     ensure!(before.is_file(), "Разрешены только обычные файлы");
-    io::copy(&mut source, &mut target)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+        target.write_all(&buffer[..count])?;
+    }
     ensure!(
         Stamp::of(&source.metadata()?) == Stamp::of(&before),
         "Исходник изменился при копировании"
     );
     best_effort_metadata(&target, &before)?;
     target.sync_all()?;
-    Ok(())
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn create_regular(path: &Path) -> Result<File> {
@@ -156,7 +165,9 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
                 fs::create_dir(&dst)?;
                 copy_directory(&path, &dst, device, depth + 1)?;
             }
-            kind if kind.is_file() => copy_regular(&path, create_regular(&dst)?)?,
+            kind if kind.is_file() => {
+                let _ = copy_regular(&path, create_regular(&dst)?)?;
+            }
             _ => anyhow::bail!("Комплект содержит ссылку или особый файл"),
         }
     }
@@ -167,24 +178,6 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
 }
 
 pub(super) fn stage(source: &Path, temporary: &Path, expected: &Snapshot) -> Result<Snapshot> {
-    if expected.directory {
-        fs::create_dir(temporary)?;
-        if let Err(error) = copy_directory(source, temporary, expected.stamp.dev, 0) {
-            let _ = remove_tree(temporary);
-            return Err(error);
-        }
-    } else {
-        let staged = create_regular(temporary)?;
-        let identity = staged.metadata()?;
-        if let Err(error) = copy_regular(source, staged) {
-            if fs::symlink_metadata(temporary)
-                .is_ok_and(|meta| meta.dev() == identity.dev() && meta.ino() == identity.ino())
-            {
-                let _ = fs::remove_file(temporary);
-            }
-            return Err(error);
-        }
-    }
     let cleanup = || {
         if expected.directory {
             let _ = remove_tree(temporary);
@@ -192,11 +185,44 @@ pub(super) fn stage(source: &Path, temporary: &Path, expected: &Snapshot) -> Res
             let _ = fs::remove_file(temporary);
         }
     };
-    let snapshot = match Snapshot::read(temporary) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            cleanup();
+    let snapshot = if expected.directory {
+        fs::create_dir(temporary)?;
+        if let Err(error) = copy_directory(source, temporary, expected.stamp.dev, 0) {
+            let _ = remove_tree(temporary);
             return Err(error);
+        }
+        match Snapshot::read(temporary) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                cleanup();
+                return Err(error);
+            }
+        }
+    } else {
+        let staged = create_regular(temporary)?;
+        let identity = staged.metadata()?;
+        let hash = match copy_regular(source, staged) {
+            Ok(hash) => hash,
+            Err(error) => {
+                if fs::symlink_metadata(temporary)
+                    .is_ok_and(|meta| meta.dev() == identity.dev() && meta.ino() == identity.ino())
+                {
+                    let _ = fs::remove_file(temporary);
+                }
+                return Err(error);
+            }
+        };
+        let meta = match fs::symlink_metadata(temporary) {
+            Ok(meta) => meta,
+            Err(error) => {
+                cleanup();
+                return Err(error.into());
+            }
+        };
+        Snapshot {
+            stamp: Stamp::of(&meta),
+            hash,
+            directory: false,
         }
     };
     if !expected.same_payload(&snapshot) {

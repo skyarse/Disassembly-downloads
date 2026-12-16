@@ -16,6 +16,7 @@ const WRAPPER_MARKER: &str = "# downloads-triage-browser-bridge";
 use crate::core::{download_origin, reverse_download};
 
 const MAX_MESSAGE_SIZE: usize = 256 * 1024;
+const MAX_RESPONSE_SIZE: usize = 900 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -345,7 +346,13 @@ pub fn serve(input: impl Read, mut output: impl Write) -> Result<()> {
         Ok(reply) => reply,
         Err(error) => json!({"ok": false, "message": error.to_string()}),
     };
-    let payload = serde_json::to_vec(&response)?;
+    let mut payload = serde_json::to_vec(&response)?;
+    if payload.len() > MAX_RESPONSE_SIZE {
+        payload = serde_json::to_vec(&json!({
+            "ok": false,
+            "message": "Response exceeded native messaging size limit",
+        }))?;
+    }
     output.write_all(&(payload.len() as u32).to_ne_bytes())?;
     output.write_all(&payload)?;
     output.flush()?;
