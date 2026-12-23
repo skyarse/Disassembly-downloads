@@ -764,7 +764,11 @@ mod tests {
         let fallback = temp.path().join("Fallback.AppImage");
         let wrapper = data.join("browser-bridge");
 
-        fs::write(&fallback, b"#!/bin/sh\necho FALLBACK_INVOKED >&2\nexit 99\n").unwrap();
+        fs::write(
+            &fallback,
+            b"#!/bin/sh\necho FALLBACK_INVOKED >&2\nexit 99\n",
+        )
+        .unwrap();
         fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
         install_in(&home, &config, &data, &fallback).unwrap();
 
@@ -802,7 +806,9 @@ mod tests {
             assert_eq!(output.stdout.len(), 4 + len);
             let reply: Value = serde_json::from_slice(&output.stdout[4..]).unwrap();
             assert_eq!(reply["ok"], true);
-            let msg = ui_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            let msg = ui_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
             assert_eq!(msg, r#"{"ipc_action":"show"}"#);
         }
 
