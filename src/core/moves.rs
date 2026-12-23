@@ -280,7 +280,7 @@ impl Engine {
                     );
                     let target = from_bytes(destination.clone());
                     serde_json::from_str::<Snapshot>(snapshot)?
-                        .verify(&target)
+                        .verify_stamp(&target)
                         .with_context(|| target.display().to_string())?;
                 }
                 Ok(())
@@ -338,7 +338,7 @@ impl Engine {
                     "Назначение уже занято: {}",
                     item.destination.display()
                 );
-                item.snapshot.verify(&item.source)?;
+                item.snapshot.verify_stamp(&item.source)?;
             }
         }
 
@@ -447,7 +447,7 @@ impl Engine {
         self.execute_groups(&[group], batch)
     }
 
-    fn copy_has_progress(&self, id: i64) -> Result<bool> {
+    pub(super) fn copy_has_progress(&self, id: i64) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM copies WHERE operation=?1 AND fingerprint IS NOT NULL)",
             [id],
@@ -495,6 +495,12 @@ impl Engine {
                 );
                 read
             };
+            let _ = download_origin::carry_in(
+                &self.state_directory,
+                expected,
+                &moved,
+                Some(destination),
+            );
             return Ok(moved);
         }
 
@@ -743,7 +749,7 @@ impl Engine {
                     )),
                 );
             };
-            if let Err(error) = snapshot.verify(&item.path) {
+            if let Err(error) = snapshot.verify_stamp(&item.path) {
                 return (0, Some(error));
             }
             if seen.insert(item.path.clone()) {
@@ -751,7 +757,7 @@ impl Engine {
             }
             for companion in &item.companions {
                 if let Some(comp_snap) = self.snapshots.get(companion) {
-                    if let Err(error) = comp_snap.verify(companion) {
+                    if let Err(error) = comp_snap.verify_stamp(companion) {
                         return (0, Some(error));
                     }
                     if seen.insert(companion.clone()) {
@@ -810,10 +816,11 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
         source_dev == trash_dev,
         "Не удалось переместить файл с другого диска в корзину без gio/kioclient"
     );
-    let name = path
+    let raw_name = path
         .file_name()
         .context("Недопустимое имя файла")?
         .to_string_lossy();
+    let name = download_origin::truncate_utf8_bytes(&raw_name, 225);
     let encoded_path: String = path
         .as_os_str()
         .as_bytes()
@@ -839,13 +846,15 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
         if present(&target_path) {
             continue;
         }
-        let Ok(mut info) = OpenOptions::new()
+        let mut info = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&info_path)
-        else {
-            continue;
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
         };
         if info.write_all(info_body.as_bytes()).is_err() || info.sync_all().is_err() {
             let _ = fs::remove_file(&info_path);

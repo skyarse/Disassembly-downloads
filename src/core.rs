@@ -14,15 +14,16 @@ use std::{
         fd::AsRawFd,
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
     path::{Component, Path, PathBuf},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub(crate) mod download_origin;
 mod media;
@@ -358,7 +359,7 @@ impl Config {
                     crate::i18n::text(lang, "err.category_matches_source")
                 );
             } else {
-                relative_destination(&self.root, folder)?;
+                relative_destination_for(&self.root, folder, lang)?;
             }
         }
         let mut rules = HashSet::new();
@@ -478,10 +479,12 @@ impl Snapshot {
         let mut digest = Sha256::new();
         let mut buffer = vec![0u8; 1_048_576];
         loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
+            let count = match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
             digest.update(&buffer[..count]);
         }
         let after = file.metadata()?;
@@ -500,11 +503,21 @@ impl Snapshot {
             directory: false,
         })
     }
+    fn verify_stamp(&self, path: &Path) -> Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_dir() == self.directory && Stamp::of(&metadata) == self.stamp,
+            "{}",
+            crate::i18n::text(crate::i18n::configured_language(), "err.file_changed")
+        );
+        Ok(())
+    }
     fn verify(&self, path: &Path) -> Result<()> {
         let current = Self::read(path)?;
         ensure!(
             current.stamp == self.stamp && current.hash == self.hash,
-            "Файл изменился после предпросмотра. Обновите очередь"
+            "{}",
+            crate::i18n::text(crate::i18n::configured_language(), "err.file_changed")
         );
         Ok(())
     }
@@ -595,6 +608,19 @@ fn unescape_mountinfo(raw: &str) -> String {
     }
     output
 }
+fn device_uuid(source: &str) -> Option<String> {
+    if !source.starts_with("/dev/") {
+        return None;
+    }
+    let target = Path::new(source).canonicalize().ok()?;
+    let entries = fs::read_dir("/dev/disk/by-uuid").ok()?;
+    for entry in entries.flatten() {
+        if entry.path().canonicalize().ok().as_deref() == Some(target.as_path()) {
+            return Some(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    None
+}
 pub(crate) fn volume_id(path: &Path) -> Result<String> {
     let meta = fs::metadata(path)?;
     let dev = meta.dev();
@@ -624,6 +650,8 @@ pub(crate) fn volume_id(path: &Path) -> Result<String> {
                 let source = right[1];
                 let value = if fsid != 0 {
                     format!("fsid:{fstype}:{fsid:x}:{root}")
+                } else if let Some(uuid) = device_uuid(source) {
+                    format!("uuid:{fstype}:{uuid}:{root}")
                 } else {
                     format!("mount:{fstype}:{source}:{mount_point}:{root}")
                 };
@@ -717,8 +745,7 @@ fn temporary(path: &Path) -> bool {
     .iter()
     .any(|e| name.ends_with(e))
 }
-fn relative_destination<'a>(root: &Path, input: &'a Path) -> Result<&'a Path> {
-    let lang = crate::i18n::configured_language();
+fn relative_destination_for<'a>(root: &Path, input: &'a Path, lang: &str) -> Result<&'a Path> {
     let relative = if input.is_absolute() {
         input
             .strip_prefix(root)
@@ -740,9 +767,12 @@ fn relative_destination<'a>(root: &Path, input: &'a Path) -> Result<&'a Path> {
     );
     Ok(relative)
 }
+#[cfg(test)]
 fn safe_destination(root: &Path, input: &Path, create: bool) -> Result<PathBuf> {
-    let lang = crate::i18n::configured_language();
-    let relative = relative_destination(root, input)?;
+    safe_destination_for(root, input, create, crate::i18n::configured_language())
+}
+fn safe_destination_for(root: &Path, input: &Path, create: bool, lang: &str) -> Result<PathBuf> {
+    let relative = relative_destination_for(root, input, lang)?;
     let mut path = root.to_path_buf();
     for part in relative.components() {
         let Component::Normal(name) = part else {
@@ -870,7 +900,9 @@ impl Engine {
                 .context(crate::i18n::text(startup_lang, "err.corrupt_settings"))?
         };
         let first_run = first_run || !config.setup_complete;
-        let db = Connection::open(state.join("history.sqlite3"))?;
+        let history_path = state.join("history.sqlite3");
+        let db = Connection::open(&history_path)?;
+        let _ = fs::set_permissions(&history_path, fs::Permissions::from_mode(0o600));
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, source BLOB NOT NULL, destination BLOB NOT NULL, snapshot TEXT NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '');
@@ -929,10 +961,18 @@ impl Engine {
             .join("autostart"))
     }
     fn persist(&mut self, mut config: Config) -> Result<()> {
+        let lang = crate::i18n::resolve_language(&config.language);
         let previous = self.config.watched_folders().collect::<Vec<_>>();
         config.root = self.normalize_source(&config.root, &previous)?;
         for source in &mut config.sources {
             source.path = self.normalize_source(&source.path, &previous)?;
+        }
+        for rule in &mut config.rules {
+            if let Some(source) = rule.source.as_ref() {
+                if let Ok(canon) = source.canonicalize() {
+                    rule.source = Some(canon);
+                }
+            }
         }
         for category in &mut config.categories {
             let folder = Path::new(&category.folder);
@@ -940,13 +980,34 @@ impl Engine {
                 && !folder.starts_with(&self.config.root)
                 && !folder.starts_with(&config.root)
             {
-                let previous = self
-                    .config
-                    .categories
-                    .iter()
-                    .find(|old| old.id == category.id && old.folder == category.folder);
+                let canonical_folder = folder
+                    .canonicalize()
+                    .unwrap_or_else(|_| folder.to_path_buf());
+                if canonical_folder.starts_with(&config.root) {
+                    category.device = None;
+                    category.volume = None;
+                    category.folder =
+                        relative_destination_for(&config.root, &canonical_folder, lang)?
+                            .to_string_lossy()
+                            .into_owned();
+                    if config.root.is_dir() {
+                        safe_destination_for(
+                            &config.root,
+                            Path::new(&category.folder),
+                            false,
+                            lang,
+                        )?;
+                    }
+                    continue;
+                }
+                let previous = self.config.categories.iter().find(|old| {
+                    old.id == category.id
+                        && (old.folder == category.folder
+                            || Path::new(&old.folder) == canonical_folder)
+                });
                 let keep_existing = category.volume.is_some() || category.device.is_some();
                 if let Some(old) = previous.filter(|_| keep_existing) {
+                    category.folder = canonical_folder.to_string_lossy().into_owned();
                     if old.volume.is_some() {
                         category.volume = old.volume.clone();
                         category.device = old.device;
@@ -954,11 +1015,12 @@ impl Engine {
                     }
                     if old.device.is_some() {
                         category.device = old.device;
-                        category.volume = volume_id(folder).ok();
+                        category.volume = volume_id(&canonical_folder).ok();
                         continue;
                     }
                 }
-                let (device, volume) = self.external_volume(folder, None, None)?;
+                let (device, volume) = self.external_volume(&canonical_folder, None, None)?;
+                category.folder = canonical_folder.to_string_lossy().into_owned();
                 category.device = Some(device);
                 category.volume = Some(volume);
                 continue;
@@ -971,11 +1033,11 @@ impl Engine {
             } else {
                 &config.root
             };
-            category.folder = relative_destination(base, folder)?
+            category.folder = relative_destination_for(base, folder, lang)?
                 .to_string_lossy()
                 .into_owned();
             if config.root.is_dir() {
-                safe_destination(&config.root, Path::new(&category.folder), false)?;
+                safe_destination_for(&config.root, Path::new(&category.folder), false, lang)?;
             }
         }
         config.validate()?;
@@ -1120,9 +1182,17 @@ impl Engine {
                 }),
             "Нельзя перемещать файлы прямо во входящую папку"
         );
+        let lang = crate::i18n::resolve_language(&self.config.language);
         if !input.is_absolute() || input.starts_with(root) {
             return Ok((
-                safe_destination(root, input, create)?,
+                safe_destination_for(root, input, create, lang)?,
+                fs::metadata(root)?.dev(),
+            ));
+        }
+        let canonical_input = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
+        if canonical_input.starts_with(root) {
+            return Ok((
+                safe_destination_for(root, &canonical_input, create, lang)?,
                 fs::metadata(root)?.dev(),
             ));
         }
@@ -1133,21 +1203,21 @@ impl Engine {
             .filter_map(|category| {
                 let base = Path::new(&category.folder);
                 ((category.volume.is_some() || category.device.is_some())
-                    && input.starts_with(base))
+                    && canonical_input.starts_with(base))
                 .then_some((base, category.volume.as_deref(), category.device))
             })
             .max_by_key(|(path, _, _)| path.components().count());
         if let Some((base, expected_volume, expected_device)) = anchor {
             let (device, _) = self.external_volume(base, expected_volume, expected_device)?;
-            let output = if base == input {
+            let output = if base == canonical_input {
                 base.to_path_buf()
             } else {
-                safe_destination(base, input, create)?
+                safe_destination_for(base, &canonical_input, create, lang)?
             };
             Ok((output, device))
         } else {
-            let (device, _) = self.external_volume(input, None, None)?;
-            Ok((input.to_path_buf(), device))
+            let (device, _) = self.external_volume(&canonical_input, None, None)?;
+            Ok((canonical_input, device))
         }
     }
     fn normalize_source(&self, path: &Path, previous: &[Source]) -> Result<PathBuf> {
@@ -1293,6 +1363,36 @@ impl Engine {
         let source_volume = volume_id(&source.path)?;
         let origins_db = download_origin::open_readonly(&self.state_directory);
         let subtitle_groups = self.subtitle_catalog(&paths, origins_db.as_ref());
+        let deferred_set: HashSet<Vec<u8>> = self
+            .db
+            .prepare("SELECT path FROM deferred")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let manual_set: HashSet<Vec<u8>> = self
+            .db
+            .prepare("SELECT path FROM manual_only")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let existing_set: HashMap<Vec<u8>, String> = if source.only_new {
+            self.db
+                .prepare("SELECT path,identity FROM existing_files WHERE root=?1")?
+                .query_map([bytes(&source.path)], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            HashMap::new()
+        };
+        let rule_extensions: Vec<String> = self
+            .config
+            .rules
+            .iter()
+            .flat_map(|rule| rule.condition.extensions.iter().cloned())
+            .collect();
+        let rule_ext_refs: Vec<&str> = rule_extensions.iter().map(String::as_str).collect();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()) as i64;
         let start = self.queue.len();
         for path in paths {
             let meta = match fs::symlink_metadata(&path) {
@@ -1324,20 +1424,21 @@ impl Engine {
             {
                 continue;
             }
-            let deferred = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deferred WHERE path=?1)",
-                params![bytes(&path)],
-                |r| r.get::<_, bool>(0),
-            )?;
-            if deferred {
+            if deferred_set.contains(bytes(&path)) {
                 continue;
             }
-            let observation = self
-                .observed
-                .entry(path.clone())
-                .or_insert((stamp.clone(), now));
+            let observation = self.observed.entry(path.clone()).or_insert_with(|| {
+                let old_enough = now_unix.saturating_sub(stamp.mtime) >= 65
+                    && now_unix.saturating_sub(stamp.ctime) >= 65;
+                let observed_at = if old_enough {
+                    now.checked_sub(Duration::from_secs(60)).unwrap_or(now)
+                } else {
+                    now
+                };
+                (stamp.clone(), observed_at)
+            });
             if observation.0 != stamp {
-                *observation = (stamp, now);
+                *observation = (stamp.clone(), now);
             }
             let elapsed = now.saturating_duration_since(observation.1);
             let stable = elapsed >= Duration::from_secs(60);
@@ -1346,35 +1447,38 @@ impl Engine {
             } else {
                 60u64.saturating_sub(elapsed.as_secs()).max(1)
             };
-            let restored = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM manual_only WHERE path=?1)",
-                params![bytes(&path)],
-                |r| r.get::<_, bool>(0),
-            )?;
+            let restored = manual_set.contains(bytes(&path));
             let legacy_identity = format!("{}:{}", meta.dev(), meta.ino());
+            let current_identity = file_identity(&source_volume, &meta);
             let existing = source.only_new
-                && self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM existing_files WHERE root=?1 AND path=?2 AND identity IN (?3,?4))",
-                    params![
-                        bytes(&source.path),
-                        bytes(&path),
-                        file_identity(&source_volume, &meta),
-                        legacy_identity
-                    ],
-                    |row| row.get::<_, bool>(0),
-                )?;
+                && existing_set
+                    .get(bytes(&path))
+                    .is_some_and(|id| *id == current_identity || *id == legacy_identity);
+            let planned_name = if self.config.rename_numeric_from_page && !directory {
+                origins_db
+                    .as_ref()
+                    .and_then(|db| download_origin::title_for_file(db, &path, &stamp))
+                    .and_then(|title| {
+                        download_origin::numeric_renamed_filename(&path, &title, &rule_ext_refs)
+                    })
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let decision = if restored {
                 None
             } else {
                 self.config
                     .decision_with_origin(&path, origin_host.as_deref())
             };
+            let category_id = decision.map(|(_, c)| c.id.clone()).unwrap_or_default();
             let mut destination = decision
                 .map(|(_, c)| {
                     if c.volume.is_some() || c.device.is_some() {
                         Ok(Path::new(&c.folder))
                     } else {
-                        relative_destination(&self.config.root, Path::new(&c.folder))
+                        relative_destination_for(&self.config.root, Path::new(&c.folder), lang)
                     }
                 })
                 .transpose()?
@@ -1383,7 +1487,12 @@ impl Engine {
             let mut action = decision.map(|(r, _)| r.action.clone()).unwrap_or_default();
             let mut season_missing = false;
             if decision.is_some_and(|(rule, _)| rule.seasons) && media::video(&path) {
-                if let Some(season) = media::season(&path) {
+                let season_path = if planned_name.is_empty() {
+                    path.as_path()
+                } else {
+                    Path::new(&planned_name)
+                };
+                if let Some(season) = media::season(season_path).or_else(|| media::season(&path)) {
                     let folder_name =
                         crate::i18n::format(lang, "season.folder", &[("season", season)]);
                     destination = Path::new(&destination)
@@ -1417,7 +1526,7 @@ impl Engine {
                 reason = crate::i18n::text(lang, "reason.season_missing");
             }
             let snapshot = if stable {
-                match self.snapshot(&path, &Stamp::of(&meta)) {
+                match self.snapshot(&path, &stamp) {
                     Ok(value) => Some(value),
                     Err(error) => {
                         reason = format!("{error:#}");
@@ -1425,13 +1534,11 @@ impl Engine {
                     }
                 }
             } else {
-                if !existing {
-                    reason = crate::i18n::format(
-                        lang,
-                        "reason.waiting",
-                        &[("seconds", wait_seconds.to_string())],
-                    );
-                }
+                reason = crate::i18n::format(
+                    lang,
+                    "reason.waiting",
+                    &[("seconds", wait_seconds.to_string())],
+                );
                 None
             };
             let current_stamp = Stamp::of(&meta);
@@ -1445,7 +1552,7 @@ impl Engine {
                     token
                 }
             };
-            self.queue.push(json!({"id":token, "name":path.file_name().unwrap().to_string_lossy(), "path":path.to_string_lossy(), "source":source.path.to_string_lossy(), "size":meta.len(), "destination":destination, "reason":reason, "ready":snapshot.is_some(), "wait_seconds":wait_seconds, "origin_page":origin_page, "origin_file":origin_file, "origin_host":origin_host.unwrap_or_default(), "action":action, "directory": directory, "manual_only":restored || existing || directory, "automatic":source.automatic}));
+            self.queue.push(json!({"id":token, "name":path.file_name().unwrap().to_string_lossy(), "planned_name":planned_name, "path":path.to_string_lossy(), "source":source.path.to_string_lossy(), "size":meta.len(), "mtime":meta.mtime(), "category_id":category_id, "destination":destination, "reason":reason, "ready":snapshot.is_some(), "wait_seconds":wait_seconds, "origin_page":origin_page, "origin_file":origin_file, "origin_host":origin_host.unwrap_or_default(), "action":action, "directory": directory, "manual_only":restored || existing || directory, "automatic":source.automatic}));
             self.pending.insert(
                 token,
                 Pending {
@@ -1466,6 +1573,9 @@ impl Engine {
         let candidates = paths
             .iter()
             .filter(|path| {
+                if !media::is_media_or_subtitle(path) {
+                    return false;
+                }
                 let Ok(metadata) = fs::symlink_metadata(path) else {
                     return false;
                 };
@@ -1570,6 +1680,9 @@ impl Engine {
     pub fn set_pause_guard(&mut self, guard: Arc<AtomicBool>) {
         self.pause_guard = guard;
     }
+    pub fn state_directory(&self) -> &Path {
+        &self.state_directory
+    }
     fn last_operation_id(&self) -> Result<i64> {
         Ok(self
             .db
@@ -1645,6 +1758,29 @@ impl Engine {
         }
         Ok(moved)
     }
+    fn notify_desktop(&self, body: &str) {
+        if cfg!(test)
+            || body.is_empty()
+            || std::env::args_os().any(|arg| arg == "--smoke-test" || arg == "--automation-test")
+        {
+            return;
+        }
+        let lang = crate::i18n::resolve_language(&self.config.language);
+        let title = crate::i18n::text(lang, "app.name");
+        let _ = host_command("notify-send")
+            .args([
+                "--app-name",
+                &title,
+                "--icon",
+                "folder-download",
+                &title,
+                body,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
     fn tick_at(&mut self, now: Instant) -> Result<()> {
         if self.first_run {
             return Ok(());
@@ -1682,7 +1818,7 @@ impl Engine {
             "Исходный путь уже занят; отмена ничего не перезаписала"
         );
         let snapshot: Snapshot = serde_json::from_str(&snapshot)?;
-        snapshot.verify(&destination)?;
+        snapshot.verify_stamp(&destination)?;
         ensure!(
             source.parent().is_some_and(Path::is_dir),
             "Исходная папка недоступна"
@@ -1749,10 +1885,23 @@ impl Engine {
             Ok(())
         })();
         if let Err(error) = result {
+            let untouched =
+                present(&destination) && !present(&source) && !self.copy_has_progress(id)?;
+            let next_state = if untouched { "moved" } else { "needs_review" };
+            let next_message = if untouched {
+                String::new()
+            } else {
+                format!("{error:#}")
+            };
             self.db.execute(
-                "UPDATE operations SET state='needs_review',message=?2 WHERE id=?1",
-                params![id, format!("{error:#}")],
+                "UPDATE operations SET state=?2,message=?3 WHERE id=?1",
+                params![id, next_state, next_message],
             )?;
+            if untouched {
+                let _ = self
+                    .db
+                    .execute("DELETE FROM copies WHERE operation=?1", [id]);
+            }
             return Err(error);
         }
         Ok(())
@@ -1879,7 +2028,53 @@ impl Engine {
         let lang = crate::i18n::resolve_language(&self.config.language);
         self.rule_test.clear();
         match request["op"].as_str().unwrap_or("") {
-            "init" | "scan" | "tick" | "tray_tick" => self.tick_at(Instant::now())?,
+            "init" | "scan" | "tick" => self.tick_at(Instant::now())?,
+            "tray_tick" => {
+                self.tick_at(Instant::now())?;
+                if !self.message.is_empty() {
+                    self.notify_desktop(&self.message);
+                }
+            }
+            "open_external" => {
+                let target = if let Some(url) = request["url"].as_str() {
+                    let clean = download_origin::web_url(url);
+                    ensure!(
+                        !clean.is_empty(),
+                        "{}",
+                        crate::i18n::text(lang, "err.browser_open_failed")
+                    );
+                    clean
+                } else if let Some(path) = request["path"].as_str() {
+                    let local = Path::new(path);
+                    ensure!(
+                        local.is_absolute() && present(local),
+                        "{}",
+                        crate::i18n::text(lang, "err.folder_open_failed")
+                    );
+                    path.to_owned()
+                } else {
+                    bail!("{}", crate::i18n::text(lang, "err.folder_open_failed"));
+                };
+                host_command("xdg-open")
+                    .arg(&target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+            }
+            "reveal_file" => {
+                let raw = request["path"]
+                    .as_str()
+                    .context(crate::i18n::text(lang, "err.folder_open_failed"))?;
+                let path = Path::new(raw);
+                ensure!(
+                    path.is_absolute() && present(path),
+                    "{}",
+                    crate::i18n::text(lang, "err.folder_open_failed")
+                );
+                reverse_download::reveal_in_file_manager(path)?;
+            }
             "set_theme" => {
                 let theme = request["theme"].as_str().context("Missing theme")?;
                 ensure!(
@@ -2155,17 +2350,26 @@ impl Engine {
                 );
             }
             "add_directory" => {
-                let path = PathBuf::from(request["path"].as_str().context("Нет папки комплекта")?);
-                ensure!(
-                    path.is_absolute() && fs::symlink_metadata(&path)?.is_dir(),
-                    "Выберите обычную папку комплекта"
+                let raw = PathBuf::from(
+                    request["path"]
+                        .as_str()
+                        .context(crate::i18n::text(lang, "err.bundle_dir_invalid"))?,
                 );
-                let root = path.parent().context("Нет исходной папки")?;
+                ensure!(
+                    raw.is_absolute() && fs::symlink_metadata(&raw)?.is_dir(),
+                    "{}",
+                    crate::i18n::text(lang, "err.bundle_dir_invalid")
+                );
+                let path = raw.canonicalize()?;
+                let root = path
+                    .parent()
+                    .context(crate::i18n::text(lang, "err.bundle_dir_outside"))?;
                 ensure!(
                     self.config
                         .watched_folders()
                         .any(|source| source.path == root),
-                    "Комплект должен находиться прямо во входящей папке"
+                    "{}",
+                    crate::i18n::text(lang, "err.bundle_dir_outside")
                 );
                 ensure!(
                     !self
@@ -2173,7 +2377,8 @@ impl Engine {
                         .exclusions
                         .iter()
                         .any(|rule| rule.matches(&path)),
-                    "Папка исключена правилами"
+                    "{}",
+                    crate::i18n::text(lang, "err.bundle_dir_excluded")
                 );
                 self.directories.insert(path);
                 self.scan_at(Instant::now())?;
@@ -2267,14 +2472,27 @@ impl Engine {
             }
             "export" => {
                 let path = Path::new(request["path"].as_str().context("Нет файла")?);
-                let mut file = OpenOptions::new()
+                let mut file = match OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
                     .open(path)
-                    .context(crate::i18n::text(lang, "err.export_exists"))?;
-                file.write_all(&serde_json::to_vec_pretty(&self.config)?)?;
-                file.sync_all()?;
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        bail!("{}", crate::i18n::text(lang, "err.export_exists"));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let write_res = (|| -> Result<()> {
+                    file.write_all(&serde_json::to_vec_pretty(&self.config)?)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if write_res.is_err() {
+                    let _ = fs::remove_file(path);
+                    return write_res;
+                }
                 self.message = crate::i18n::text(lang, "notice.settings_exported");
             }
             _ => bail!("{}", crate::i18n::text(lang, "err.unknown_command")),
@@ -2315,7 +2533,15 @@ impl Engine {
             })
             .to_string();
         }
-        json!({"config":self.config,"language":resolved_lang,"strings":strings,"download_origins":download_origin::enabled(),"browser_extensions":crate::browser_bridge::extension_directory().ok(),"first_run":self.first_run,"queue":self.queue,"history":self.history().unwrap_or_default(),"source_errors": self.source_errors,"plan":self.plan_view(),"duplicates":self.duplicates,"message":self.message,"error":error,"matches":self.rule_test,"request_id":request_id,"operation":operation}).to_string()
+        let deferred_count: i64 = self
+            .db
+            .query_row("SELECT count(*) FROM deferred", [], |row| row.get(0))
+            .unwrap_or(0);
+        let bridge_health = json!({
+            "browsers": crate::browser_bridge::registered_browsers(),
+            "recorded": download_origin::recorded_count(&self.state_directory),
+        });
+        json!({"config":self.config,"language":resolved_lang,"strings":strings,"download_origins":download_origin::enabled(),"browser_extensions":crate::browser_bridge::extension_directory().ok(),"bridge_health":bridge_health,"deferred_count":deferred_count,"first_run":self.first_run,"queue":self.queue,"history":self.history().unwrap_or_default(),"source_errors": self.source_errors,"plan":self.plan_view(),"duplicates":self.duplicates,"message":self.message,"error":error,"matches":self.rule_test,"request_id":request_id,"operation":operation}).to_string()
     }
 }
 
@@ -3513,5 +3739,127 @@ mod tests {
             .query_row("SELECT count(*) FROM download_hidden", [], |row| row.get(0))
             .unwrap();
         assert!(hidden_rows >= 1);
+        let moved_location: Vec<u8> = db
+            .query_row(
+                "SELECT path FROM download_locations ORDER BY origin DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(from_bytes(moved_location), moved);
+    }
+    #[test]
+    fn planned_numeric_rename_drives_season_folder_and_category_id() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let mut config = engine.config.clone();
+        config.rules.insert(
+            0,
+            Rule {
+                id: "anime".into(),
+                name: "Anime".into(),
+                condition: Condition {
+                    extensions: vec!["mp4".into()],
+                    pattern: String::new(),
+                    domain: String::new(),
+                },
+                category_id: "pictures".into(),
+                action: "move".into(),
+                active: true,
+                source: None,
+                seasons: true,
+            },
+        );
+        let saved = command(&mut engine, json!({"op": "save", "config": config}));
+        assert_eq!(saved["error"], "");
+
+        let file = root.join("_133337474.mp4");
+        fs::write(&file, b"anime video bytes").unwrap();
+        let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let snap = Snapshot::read(&file).unwrap();
+        let s = snap.stamp;
+        db.execute(
+            "INSERT INTO download_origins VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                s.dev.to_string(),
+                s.ino.to_string(),
+                s.size,
+                s.mtime,
+                s.mtime_ns,
+                s.ctime,
+                s.ctime_ns,
+                snap.hash,
+                "https://v14.vost.pw/tip/tv/4056.html",
+                "https://d2.vost.pw/_133337474.mp4"
+            ],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO download_titles VALUES(?1,?2)",
+            params![id, "О моём перерождении в меч — S02E06"],
+        )
+        .unwrap();
+        drop(db);
+
+        let token = ready(&mut engine);
+        let row = &engine.queue[0];
+        assert_eq!(
+            row["planned_name"],
+            "О моём перерождении в меч — S02E06.mp4"
+        );
+        assert_eq!(row["category_id"], "pictures");
+        assert_eq!(row["destination"], "Картинки/Сезон 02");
+        assert_eq!(row["action"], "move");
+        let dest = row["destination"].clone();
+
+        let plan = command(
+            &mut engine,
+            json!({"op": "plan_move", "items": [{"id": token, "folder": dest}]}),
+        );
+        assert_eq!(plan["error"], "");
+        let applied = command(
+            &mut engine,
+            json!({"op": "apply_move", "id": plan["plan"]["id"]}),
+        );
+        assert_eq!(applied["error"], "");
+        assert!(root
+            .join("Картинки/Сезон 02/О моём перерождении в меч — S02E06.mp4")
+            .is_file());
+    }
+    #[test]
+    fn failed_undo_without_partial_copy_stays_retryable() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join("retry.png");
+        fs::write(&file, b"bytes").unwrap();
+        let token = ready(&mut engine);
+        let plan = command(
+            &mut engine,
+            json!({"op": "plan_move", "items": [{"id": token, "folder": "Картинки"}]}),
+        );
+        let applied = command(
+            &mut engine,
+            json!({"op": "apply_move", "id": plan["plan"]["id"]}),
+        );
+        assert_eq!(applied["error"], "");
+        let op_id = applied["history"][0]["id"].as_i64().unwrap();
+
+        fs::write(&file, b"blocker").unwrap();
+        let blocked = command(&mut engine, json!({"op": "undo", "id": op_id}));
+        assert!(!blocked["error"].as_str().unwrap().is_empty());
+        let state: String = engine
+            .db
+            .query_row("SELECT state FROM operations WHERE id=?1", [op_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "moved");
+
+        fs::remove_file(&file).unwrap();
+        let retried = command(&mut engine, json!({"op": "undo", "id": op_id}));
+        assert_eq!(retried["error"], "");
+        assert!(file.is_file());
     }
 }

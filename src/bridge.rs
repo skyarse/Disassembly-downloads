@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -57,7 +57,7 @@ pub mod ffi {
 
 pub struct BackendRust {
     response: QString,
-    sender: Option<mpsc::SyncSender<String>>,
+    sender: Arc<Mutex<Option<mpsc::SyncSender<String>>>>,
     receiver: mpsc::Receiver<String>,
     pause_guard: Arc<AtomicBool>,
     window_open: Arc<AtomicBool>,
@@ -65,7 +65,9 @@ pub struct BackendRust {
 }
 impl Drop for BackendRust {
     fn drop(&mut self) {
-        self.sender.take();
+        if let Ok(mut guard) = self.sender.lock() {
+            guard.take();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -74,16 +76,28 @@ impl Drop for BackendRust {
 impl Default for BackendRust {
     fn default() -> Self {
         let (sender, commands) = mpsc::sync_channel::<String>(8);
+        let shared_sender = Arc::new(Mutex::new(Some(sender)));
         let (results, receiver) = mpsc::channel();
         let pause_guard = Arc::new(AtomicBool::new(false));
         let window_open = Arc::new(AtomicBool::new(false));
         let worker_window = window_open.clone();
         let worker_guard = pause_guard.clone();
+        let ipc_commands = shared_sender.clone();
+        let ipc_results = results.clone();
         let worker = std::thread::spawn(move || {
             let mut engine = crate::core::Engine::open_default();
-            if let Ok(engine) = &mut engine {
-                engine.set_pause_guard(worker_guard);
-            }
+            let _ipc = match &mut engine {
+                Ok(engine) => {
+                    engine.set_pause_guard(worker_guard);
+                    crate::ipc::DaemonIpc::start(
+                        engine.state_directory(),
+                        ipc_results,
+                        ipc_commands,
+                    )
+                    .ok()
+                }
+                Err(_) => None,
+            };
             let interval = Duration::from_secs(15);
             let mut next_tick = Instant::now() + interval;
             loop {
@@ -145,7 +159,7 @@ impl Default for BackendRust {
         });
         Self {
             response: QString::default(),
-            sender: Some(sender),
+            sender: shared_sender,
             receiver,
             pause_guard,
             window_open,
@@ -186,8 +200,14 @@ impl ffi::Backend {
         let sent = self
             .rust()
             .sender
-            .as_ref()
-            .is_some_and(|sender| sender.try_send(command.to_string()).is_ok());
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|sender| sender.try_send(command.to_string()).is_ok())
+            })
+            .unwrap_or(false);
         if !sent {
             if let Some(previous) = previous_guard {
                 self.rust().pause_guard.store(previous, Ordering::Release);

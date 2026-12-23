@@ -1,8 +1,13 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const host = "net.skyarse.downloads_triage";
 const summary = document.getElementById("summary");
+const openAppButton = document.getElementById("open-app");
 const filterInput = document.getElementById("filter");
+const statusBar = document.getElementById("status-bar");
 const message = document.getElementById("message");
+const retryButton = document.getElementById("retry");
+const permissionBar = document.getElementById("permission-bar");
+const grantSiteButton = document.getElementById("grant-site");
 const pageSection = document.getElementById("page-section");
 const pageHeading = document.getElementById("page-heading");
 const list = document.getElementById("files");
@@ -12,6 +17,7 @@ const recentList = document.getElementById("recent");
 const footer = document.getElementById("footer");
 const restoreButton = document.getElementById("restore-hidden");
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
+const animevostHostRe = /(?:^|\.)(?:animevost\.org|vost\.pw)$/i;
 const messages = {
     en: {
         title: "Downloads Triage",
@@ -26,13 +32,16 @@ const messages = {
         recentDownloads: "Recent downloads",
         none: "No recorded downloads yet",
         noMatches: "No matching downloads",
-        filterPlaceholder: "Filter by file or folder…",
+        filterPlaceholder: "Filter by file, folder, or site…",
         showInDolphin: "In Dolphin",
+        shownInDolphin: "Opened ✓",
         showInDolphinLabel: "Show in Dolphin: ",
         openSource: "Open source page",
+        openApp: "Open app",
         hideFromList: "Hide from list",
         restoreHidden: "Show hidden",
         retry: "Retry",
+        grantSite: "Allow episode detection on this site",
         removedGone: "File was deleted or moved outside watched folders.",
     },
     ru: {
@@ -48,13 +57,16 @@ const messages = {
         recentDownloads: "Недавние загрузки",
         none: "Сохранённых загрузок пока нет",
         noMatches: "Ничего не найдено",
-        filterPlaceholder: "Поиск по файлу или папке…",
+        filterPlaceholder: "Поиск по файлу, папке или сайту…",
         showInDolphin: "В Dolphin",
+        shownInDolphin: "Открыто ✓",
         showInDolphinLabel: "Показать в Dolphin: ",
         openSource: "Открыть страницу загрузки",
+        openApp: "Открыть",
         hideFromList: "Скрыть из списка",
         restoreHidden: "Вернуть скрытые",
         retry: "Повторить",
+        grantSite: "Разрешить определение серий на этом сайте",
         removedGone: "Файл был удалён или перенесён вне отслеживаемых папок.",
     },
 };
@@ -65,6 +77,7 @@ const state = {
     recentFiles: [],
     hiddenCount: 0,
     query: "",
+    connected: false,
 };
 
 function currentLanguage() {
@@ -82,9 +95,16 @@ function isTrackingParam(name) {
     return lower.startsWith("utm_") || trackingParams.has(lower);
 }
 
-function showMessage(text = "") {
+function showMessage(text = "", showRetry = false) {
     message.textContent = text;
     message.hidden = !text;
+    if (retryButton) {
+        retryButton.hidden = !showRetry;
+        retryButton.textContent = t("retry");
+    }
+    if (statusBar) {
+        statusBar.hidden = !text && !showRetry;
+    }
 }
 
 function webAddress(value, cleanPage = false) {
@@ -127,10 +147,10 @@ function describeError(error, title) {
     if (error instanceof ConnectionError) {
         const hint = t("repairHint");
         if (title) summary.textContent = t("connectTitle");
-        showMessage(detail ? hint + " " + t("browserPrefix") + detail : hint);
+        showMessage(detail ? hint + " " + t("browserPrefix") + detail : hint, title);
     } else {
         if (title) summary.textContent = t("listTitle");
-        showMessage(detail || t("requestFailed"));
+        showMessage(detail || t("requestFailed"), title);
     }
 }
 
@@ -146,7 +166,8 @@ function matchesQuery(file, needle) {
     if (!needle) return true;
     const name = (file.name || "").toLowerCase();
     const folder = (file.folder || "").toLowerCase();
-    return name.includes(needle) || folder.includes(needle);
+    const page = (file.page || "").toLowerCase();
+    return name.includes(needle) || folder.includes(needle) || page.includes(needle);
 }
 
 function removeFileById(id) {
@@ -193,6 +214,10 @@ function createRow(file, showSourceButton) {
                 showMessage(t("removedGone"));
                 removeFileById(file.id);
                 return;
+            }
+            button.textContent = t("shownInDolphin");
+            if (typeof setTimeout === "function") {
+                setTimeout(() => { button.textContent = t("showInDolphin"); }, 900);
             }
         } catch (error) {
             describeError(error, false);
@@ -253,11 +278,20 @@ function renderState() {
         if (filterInput) filterInput.value = "";
     }
 
+    if (openAppButton) {
+        openAppButton.hidden = !state.connected;
+        openAppButton.textContent = t("openApp");
+    }
+
     if (filterInput) {
         const showFilter = totalCount >= 5 || state.query.trim().length > 0;
+        const wasHidden = filterInput.hidden;
         filterInput.hidden = !showFilter;
         filterInput.placeholder = t("filterPlaceholder");
         filterInput.setAttribute("aria-label", t("filterPlaceholder"));
+        if (showFilter && wasHidden && typeof filterInput.focus === "function") {
+            filterInput.focus();
+        }
     }
 
     const needle = state.query.trim().toLowerCase();
@@ -288,6 +322,30 @@ function renderState() {
         footer.hidden = state.hiddenCount <= 0;
         restoreButton.textContent = `${t("restoreHidden")} (${state.hiddenCount})`;
     }
+}
+
+async function checkSitePermission(page) {
+    if (!permissionBar || !grantSiteButton || !page || !api.permissions?.contains || !api.permissions?.request) {
+        return;
+    }
+    try {
+        const parsed = new URL(page);
+        if (!animevostHostRe.test(parsed.hostname)) return;
+        const originPattern = `${parsed.origin}/*`;
+        const granted = await api.permissions.contains({ origins: [originPattern] });
+        if (granted) {
+            permissionBar.hidden = true;
+            return;
+        }
+        grantSiteButton.textContent = t("grantSite");
+        permissionBar.hidden = false;
+        grantSiteButton.onclick = async () => {
+            try {
+                const ok = await api.permissions.request({ origins: [originPattern] });
+                if (ok) permissionBar.hidden = true;
+            } catch {}
+        };
+    } catch {}
 }
 
 async function load(page) {
@@ -324,9 +382,14 @@ async function load(page) {
     }
     if (api.runtime?.sendMessage) {
         try {
-            api.runtime.sendMessage({ type: "clear_badge" });
+            const reply = await Promise.resolve(api.runtime.sendMessage({ type: "get_last_error" })).catch(() => null);
+            if (reply?.error) {
+                showMessage(reply.error, false);
+            }
+            await Promise.resolve(api.runtime.sendMessage({ type: "clear_badge" })).catch(() => null);
         } catch {}
     }
+    state.connected = true;
     state.page = page;
     state.pageFiles = (result.files || []).filter(file => file.available !== false);
     state.recentFiles = (result.recent || []).filter(file => file.available !== false);
@@ -334,6 +397,7 @@ async function load(page) {
         ? result.hidden_count
         : 0;
     renderState();
+    await checkSitePermission(page);
 }
 
 async function start() {
@@ -344,6 +408,32 @@ async function start() {
         filterInput.addEventListener("input", () => {
             state.query = filterInput.value || "";
             renderState();
+        });
+    }
+    if (openAppButton) {
+        openAppButton.addEventListener("click", async () => {
+            openAppButton.disabled = true;
+            try {
+                await request({ action: "open_app" });
+            } catch (error) {
+                describeError(error, false);
+            } finally {
+                openAppButton.disabled = false;
+            }
+        });
+    }
+    if (retryButton) {
+        retryButton.addEventListener("click", async () => {
+            retryButton.disabled = true;
+            showMessage();
+            summary.textContent = t("checking");
+            try {
+                await load(state.page);
+            } catch (error) {
+                describeError(error, true);
+            } finally {
+                retryButton.disabled = false;
+            }
         });
     }
     if (restoreButton) {
@@ -363,6 +453,7 @@ async function start() {
     try {
         const [tab] = await api.tabs.query({ active: true, currentWindow: true });
         const page = webAddress(tab?.url, true);
+        state.page = page;
         await load(page);
     } catch (error) {
         describeError(error, true);

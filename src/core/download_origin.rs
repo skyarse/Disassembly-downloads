@@ -3,9 +3,9 @@ use anyhow::{bail, ensure, Context, Result};
 use cxx_qt_lib::QUrl;
 use rusqlite::{params, Connection, OpenFlags};
 use std::{
-    ffi::OsString,
+    ffi::{CString, OsString},
     fs::{self, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -216,7 +216,7 @@ fn extract_numeric_id(stem: &str) -> Option<String> {
     (digits.len() >= 5 && digits.chars().all(|ch| ch.is_ascii_digit())).then(|| digits.to_owned())
 }
 
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+pub(super) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
@@ -316,6 +316,8 @@ fn has_episode_marker(title: &str) -> bool {
         "special",
         "ova",
         "ова",
+        "фильм",
+        "movie",
     ] {
         if contains_word(&lower, word) {
             return true;
@@ -472,10 +474,79 @@ fn saved(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<Vec<Links>
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn can_instant_rename_with_settings(path: &Path, settings: Option<&serde_json::Value>) -> bool {
+fn write_xattr(path: &Path, name: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let Ok(c_name) = CString::new(name) else {
+        return;
+    };
+    let raw = value.as_bytes();
+    unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            raw.as_ptr().cast(),
+            raw.len(),
+            0,
+        );
+    }
+}
+
+fn read_xattr(path: &Path, name: &str) -> Option<String> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let c_name = CString::new(name).ok()?;
+    let size = unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size <= 0 || size > 16384 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let read = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if read <= 0 {
+        return None;
+    }
+    buf.truncate(read as usize);
+    String::from_utf8(buf)
+        .ok()
+        .map(|value| web_url(&value))
+        .filter(|value| !value.is_empty())
+}
+
+pub(super) fn recorded_count(state_directory: &Path) -> usize {
+    let Some(db) = open_readonly(state_directory) else {
+        return 0;
+    };
+    db.query_row("SELECT count(*) FROM download_origins", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_or(0, |count| count.max(0) as usize)
+}
+
+fn can_instant_rename_with_settings(
+    path: &Path,
+    origin_host: Option<&str>,
+    settings: Option<&serde_json::Value>,
+) -> bool {
     let Some(value) = settings else {
         return false;
     };
+    if value
+        .get("setup_complete")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
+        return false;
+    }
     let rename_enabled = value
         .get("rename_numeric_from_page")
         .and_then(serde_json::Value::as_bool)
@@ -485,6 +556,16 @@ fn can_instant_rename_with_settings(path: &Path, settings: Option<&serde_json::V
     }
     if value.get("mode").and_then(serde_json::Value::as_str) != Some("automatic") {
         return false;
+    }
+    if let Some(exclusions) = value.get("exclusions") {
+        if let Ok(parsed) = serde_json::from_value::<Vec<super::Condition>>(exclusions.clone()) {
+            if parsed
+                .iter()
+                .any(|condition| condition.matches_with_origin(path, origin_host))
+            {
+                return false;
+            }
+        }
     }
     let Some(parent) = path.parent() else {
         return false;
@@ -537,7 +618,7 @@ fn can_instant_rename_with_settings(path: &Path, settings: Option<&serde_json::V
     true
 }
 
-fn can_instant_rename(path: &Path) -> bool {
+fn can_instant_rename(path: &Path, origin_host: Option<&str>) -> bool {
     let Some(settings_path) =
         dirs::config_dir().map(|dir| dir.join("downloads-triage/settings.json"))
     else {
@@ -549,7 +630,7 @@ fn can_instant_rename(path: &Path) -> bool {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return false;
     };
-    can_instant_rename_with_settings(path, Some(&value))
+    can_instant_rename_with_settings(path, origin_host, Some(&value))
 }
 
 fn maybe_rename_in_place(path: &Path, title: &str) -> Option<PathBuf> {
@@ -609,6 +690,16 @@ pub(crate) fn record(
         "{}",
         crate::i18n::text(lang, "err.origin_no_url")
     );
+    let xattr_origin = if !links.file.is_empty() {
+        &links.file
+    } else {
+        &links.page
+    };
+    write_xattr(&path, "user.xdg.origin.url", xattr_origin);
+    if !links.page.is_empty() && links.page != links.file {
+        write_xattr(&path, "user.xdg.referrer.url", &links.page);
+    }
+    let metadata = fs::symlink_metadata(&path)?;
     let mut snapshot = Snapshot::read(&path)?;
     ensure!(
         snapshot.stamp == Stamp::of(&metadata) && !snapshot.directory,
@@ -636,23 +727,30 @@ pub(crate) fn record(
     }
     transaction.commit()?;
 
-    if !clean_title.is_empty() && can_instant_rename(&path) {
+    let origin_host = url_host(&links.page).or_else(|| url_host(&links.file));
+    if !clean_title.is_empty() && can_instant_rename(&path, origin_host.as_deref()) {
         if let Some(renamed_path) = maybe_rename_in_place(&path, &clean_title) {
             if let Ok(new_meta) = fs::symlink_metadata(&renamed_path) {
                 let new_stamp = Stamp::of(&new_meta);
                 if new_stamp.ino == snapshot.stamp.ino && new_stamp.size == snapshot.stamp.size {
                     snapshot.stamp = new_stamp;
                     if let Ok(tx) = db.transaction() {
-                        let updated = tx.execute(
+                        let target_id = match tx.execute(
                             "UPDATE OR IGNORE download_origins
                              SET ctime=?1, cns=?2 WHERE rowid=?3",
                             params![snapshot.stamp.ctime, snapshot.stamp.ctime_ns, origin],
-                        );
-                        let _ = tx.execute(
-                            "INSERT OR REPLACE INTO download_locations(origin,path) VALUES(?1,?2)",
-                            params![origin, bytes(&renamed_path)],
-                        );
-                        if updated.is_ok() {
+                        ) {
+                            Ok(1) => Ok(origin),
+                            Ok(_) => save(&tx, &snapshot, &links).inspect(|&id| {
+                                carry_metadata(&tx, origin, id, Some(&renamed_path));
+                            }),
+                            Err(error) => Err(error.into()),
+                        };
+                        if let Ok(id) = target_id {
+                            let _ = tx.execute(
+                                "INSERT OR REPLACE INTO download_locations(origin,path) VALUES(?1,?2)",
+                                params![id, bytes(&renamed_path)],
+                            );
                             let _ = tx.commit();
                         }
                     }
@@ -762,9 +860,20 @@ fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
         .into_iter()
         .map(|link| if as_page { link.page } else { link.file })
         .map(|url| web_url(&url))
+        .filter(|url| !url.is_empty())
         .collect::<Vec<_>>();
     urls.sort();
     urls.dedup();
+    if urls.is_empty() {
+        let attr = if as_page {
+            "user.xdg.referrer.url"
+        } else {
+            "user.xdg.origin.url"
+        };
+        if let Some(fallback) = read_xattr(path, attr) {
+            urls.push(fallback);
+        }
+    }
     match urls.as_slice() {
         [url] if !url.is_empty() => Ok(url.clone()),
         [] | [_] if as_page => bail!("{}", crate::i18n::text(lang, "err.page_not_found")),
@@ -778,10 +887,7 @@ pub(crate) fn open(path: &Path, as_page: bool) -> Result<()> {
     let path = path.canonicalize()?;
     let url = lookup(&database()?, &path, as_page)?;
     ensure!(
-        host_command("/usr/bin/xdg-open")
-            .arg(url)
-            .status()?
-            .success(),
+        host_command("xdg-open").arg(url).status()?.success(),
         "{}",
         crate::i18n::text(lang, "err.browser_open_failed")
     );
@@ -982,5 +1088,60 @@ mod tests {
             numeric_renamed_filename(Path::new("/tmp/_133337474.mp4"), &long_cyrillic, &[])
                 .unwrap();
         assert!(renamed_long.to_string_lossy().len() <= 200);
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_133337474.mp4"),
+                "О моём перерождении в меч — S02E06",
+                &[],
+            )
+            .unwrap(),
+            "О моём перерождении в меч — S02E06.mp4"
+        );
+    }
+
+    #[test]
+    fn instant_rename_respects_exclusions_and_setup_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("_133337474.mp4");
+        fs::write(&file, b"video").unwrap();
+        let incomplete = serde_json::json!({
+            "mode": "automatic",
+            "setup_complete": false,
+            "root": dir.path(),
+            "root_automatic": true,
+            "rename_numeric_from_page": true,
+            "exclusions": [],
+        });
+        assert!(!can_instant_rename_with_settings(
+            &file,
+            Some("v14.vost.pw"),
+            Some(&incomplete)
+        ));
+        let excluded = serde_json::json!({
+            "mode": "automatic",
+            "setup_complete": true,
+            "root": dir.path(),
+            "root_automatic": true,
+            "rename_numeric_from_page": true,
+            "exclusions": [{"extensions": ["mp4"], "pattern": "", "domain": "vost.pw"}],
+        });
+        assert!(!can_instant_rename_with_settings(
+            &file,
+            Some("v14.vost.pw"),
+            Some(&excluded)
+        ));
+        let allowed = serde_json::json!({
+            "mode": "automatic",
+            "setup_complete": true,
+            "root": dir.path(),
+            "root_automatic": true,
+            "rename_numeric_from_page": true,
+            "exclusions": [],
+        });
+        assert!(can_instant_rename_with_settings(
+            &file,
+            Some("v14.vost.pw"),
+            Some(&allowed)
+        ));
     }
 }

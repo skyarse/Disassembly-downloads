@@ -47,6 +47,7 @@ enum Query {
         id: i64,
     },
     RestoreHidden,
+    OpenApp,
 }
 
 #[derive(Deserialize)]
@@ -73,7 +74,11 @@ fn data_directory() -> Result<PathBuf> {
         .join("downloads-triage"))
 }
 
-fn registrations(home: &Path, config: &Path, wrapper: &Path) -> [(PathBuf, Value); 3] {
+fn browser_targets(
+    home: &Path,
+    config: &Path,
+    wrapper: &Path,
+) -> Vec<(String, PathBuf, Value, bool)> {
     let manifest = |permission: Value| {
         let mut document = json!({
             "name": HOST,
@@ -88,27 +93,155 @@ fn registrations(home: &Path, config: &Path, wrapper: &Path) -> [(PathBuf, Value
         document
     };
     let native_name = format!("{HOST}.json");
+    let firefox = manifest(json!({"allowed_extensions": [FIREFOX_ID]}));
     let chromium =
         manifest(json!({"allowed_origins": [format!("chrome-extension://{CHROMIUM_ID}/")]}));
-    [
+
+    let mut list = vec![
         (
+            "Firefox".to_owned(),
             home.join(".mozilla/native-messaging-hosts")
                 .join(&native_name),
-            manifest(json!({"allowed_extensions": [FIREFOX_ID]})),
+            firefox.clone(),
+            true,
         ),
         (
+            "Chromium".to_owned(),
             config
                 .join("chromium/NativeMessagingHosts")
                 .join(&native_name),
             chromium.clone(),
+            true,
         ),
         (
+            "Google Chrome".to_owned(),
             config
                 .join("google-chrome/NativeMessagingHosts")
                 .join(&native_name),
-            chromium,
+            chromium.clone(),
+            true,
         ),
-    ]
+    ];
+
+    let optional: [(&str, PathBuf, PathBuf, &Value); 14] = [
+        (
+            "Firefox (Flatpak)",
+            home.join(".var/app/org.mozilla.firefox"),
+            home.join(".var/app/org.mozilla.firefox/.mozilla/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "LibreWolf",
+            home.join(".librewolf"),
+            home.join(".librewolf/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "LibreWolf (Flatpak)",
+            home.join(".var/app/io.gitlab.librewolf-community"),
+            home.join(".var/app/io.gitlab.librewolf-community/.librewolf/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "Floorp",
+            home.join(".floorp"),
+            home.join(".floorp/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "Floorp (Flatpak)",
+            home.join(".var/app/one.ablaze.floorp"),
+            home.join(".var/app/one.ablaze.floorp/.floorp/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "Zen",
+            home.join(".zen"),
+            home.join(".zen/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "Zen (Flatpak)",
+            home.join(".var/app/app.zen_browser.zen"),
+            home.join(".var/app/app.zen_browser.zen/.zen/native-messaging-hosts"),
+            &firefox,
+        ),
+        (
+            "Chromium (Flatpak)",
+            home.join(".var/app/org.chromium.Chromium"),
+            home.join(".var/app/org.chromium.Chromium/config/chromium/NativeMessagingHosts"),
+            &chromium,
+        ),
+        (
+            "Chrome (Flatpak)",
+            home.join(".var/app/com.google.Chrome"),
+            home.join(".var/app/com.google.Chrome/config/google-chrome/NativeMessagingHosts"),
+            &chromium,
+        ),
+        (
+            "Brave",
+            config.join("BraveSoftware/Brave-Browser"),
+            config.join("BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+            &chromium,
+        ),
+        (
+            "Brave (Flatpak)",
+            home.join(".var/app/com.brave.Browser"),
+            home.join(
+                ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/NativeMessagingHosts",
+            ),
+            &chromium,
+        ),
+        (
+            "Vivaldi",
+            config.join("vivaldi"),
+            config.join("vivaldi/NativeMessagingHosts"),
+            &chromium,
+        ),
+        (
+            "Edge",
+            config.join("microsoft-edge"),
+            config.join("microsoft-edge/NativeMessagingHosts"),
+            &chromium,
+        ),
+        (
+            "Edge (Flatpak)",
+            home.join(".var/app/com.microsoft.Edge"),
+            home.join(".var/app/com.microsoft.Edge/config/microsoft-edge/NativeMessagingHosts"),
+            &chromium,
+        ),
+    ];
+
+    for (label, probe, dir, manifest) in optional {
+        let path = dir.join(&native_name);
+        let present = probe.is_dir() || path_exists(&path).unwrap_or(false);
+        list.push((label.to_owned(), path, manifest.clone(), present));
+    }
+    list
+}
+
+fn registrations(home: &Path, config: &Path, wrapper: &Path) -> Vec<(PathBuf, Value)> {
+    browser_targets(home, config, wrapper)
+        .into_iter()
+        .filter(|(_, _, _, active)| *active)
+        .map(|(_, path, manifest, _)| (path, manifest))
+        .collect()
+}
+
+pub fn registered_browsers() -> Vec<String> {
+    let (Some(home), Some(config), Ok(data)) =
+        (dirs::home_dir(), dirs::config_dir(), data_directory())
+    else {
+        return Vec::new();
+    };
+    let wrapper = data.join("browser-bridge");
+    browser_targets(&home, &config, &wrapper)
+        .into_iter()
+        .filter(|(_, path, _, _)| {
+            path_exists(path).unwrap_or(false) && is_owned_manifest(path).unwrap_or(false)
+        })
+        .map(|(label, _, _, _)| label)
+        .collect()
 }
 
 fn is_owned_manifest(path: &Path) -> Result<bool> {
@@ -151,7 +284,7 @@ pub fn uninstall() -> Result<()> {
 
 fn uninstall_in(home: &Path, config: &Path, data: &Path) -> Result<()> {
     let wrapper = data.join("browser-bridge");
-    for (path, _) in registrations(home, config, &wrapper) {
+    for (_, path, _, _) in browser_targets(home, config, &wrapper) {
         if path_exists(&path)? {
             ensure!(
                 is_owned_manifest(&path)?,
@@ -183,13 +316,40 @@ fn shell_quote(path: &Path) -> Result<String> {
 
 fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Result<()> {
     let wrapper = data.join("browser-bridge");
+    let socket = crate::ipc::socket_path_in(data);
     let data_home = data.parent().unwrap_or(home);
     let quoted_data_home = shell_quote(data_home)?;
     let quoted_config_home = shell_quote(config)?;
+    let quoted_socket = shell_quote(&socket)?;
     let quote = shell_quote(executable)?;
     let script = format!(
         "#!/bin/sh\n\
          {WRAPPER_MARKER}\n\
+         SOCK='{quoted_socket}'\n\
+         if [ -S \"$SOCK\" ] && command -v python3 >/dev/null 2>&1; then\n\
+           python3 -c 'import socket,struct,sys\n\
+s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n\
+s.settimeout(10)\n\
+try: s.connect(sys.argv[1])\n\
+except OSError: sys.exit(75)\n\
+hdr=sys.stdin.buffer.read(4)\n\
+if len(hdr)<4: sys.exit(1)\n\
+n=struct.unpack(\"=I\",hdr)[0]\n\
+body=sys.stdin.buffer.read(n)\n\
+if len(body)<n: sys.exit(1)\n\
+s.sendall(hdr+body)\n\
+def rx(k):\n\
+ b=bytearray()\n\
+ while len(b)<k:\n\
+  c=s.recv(k-len(b))\n\
+  if not c: sys.exit(1)\n\
+  b.extend(c)\n\
+ return bytes(b)\n\
+rh=rx(4)\n\
+rn=struct.unpack(\"=I\",rh)[0]\n\
+sys.stdout.buffer.write(rh+rx(rn))\n\
+sys.stdout.buffer.flush()' \"$SOCK\" && exit 0\n\
+         fi\n\
          if [ -f /.flatpak-info ]; then\n\
            export XDG_DATA_HOME='{quoted_data_home}'\n\
            export XDG_CONFIG_HOME='{quoted_config_home}'\n\
@@ -341,6 +501,39 @@ fn read_message(mut input: impl Read) -> Result<Request> {
     Ok(serde_json::from_slice(&payload)?)
 }
 
+pub(crate) fn handle_frame(payload: &[u8]) -> (Value, bool, bool) {
+    match serde_json::from_slice::<Request>(payload) {
+        Ok(Request::Query(Query::OpenApp)) => (json!({"ok": true}), false, true),
+        Ok(Request::Download(download)) => match download_origin::record(
+            &download.path,
+            &download.page,
+            &download.file,
+            download.size,
+            &download.title,
+        ) {
+            Ok(()) => (json!({"ok": true}), true, false),
+            Err(error) => (
+                json!({"ok": false, "message": error.to_string()}),
+                false,
+                false,
+            ),
+        },
+        Ok(request) => match handle(request) {
+            Ok(reply) => (reply, false, false),
+            Err(error) => (
+                json!({"ok": false, "message": error.to_string()}),
+                false,
+                false,
+            ),
+        },
+        Err(error) => (
+            json!({"ok": false, "message": error.to_string()}),
+            false,
+            false,
+        ),
+    }
+}
+
 pub fn serve(input: impl Read, mut output: impl Write) -> Result<()> {
     let response = match read_message(input).and_then(handle) {
         Ok(reply) => reply,
@@ -385,6 +578,10 @@ fn handle(request: Request) -> Result<Value> {
         }
         Request::Query(Query::RestoreHidden) => {
             reverse_download::restore_hidden()?;
+            Ok(json!({"ok": true}))
+        }
+        Request::Query(Query::OpenApp) => {
+            let _ = crate::ipc::try_show_running();
             Ok(json!({"ok": true}))
         }
     }
@@ -457,10 +654,12 @@ mod tests {
             fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        let [(firefox, _), (chromium, _), _] = registrations(&home, &config, &wrapper);
-        let text = fs::read_to_string(&firefox).unwrap();
+        let regs = registrations(&home, &config, &wrapper);
+        let firefox = &regs[0].0;
+        let chromium = &regs[1].0;
+        let text = fs::read_to_string(firefox).unwrap();
         assert!(text.contains(FIREFOX_ID));
-        assert!(fs::read_to_string(&chromium).unwrap().contains(CHROMIUM_ID));
+        assert!(fs::read_to_string(chromium).unwrap().contains(CHROMIUM_ID));
         assert!(data
             .join("browser-extensions/firefox/manifest.json")
             .is_file());
@@ -473,7 +672,7 @@ mod tests {
         assert!(data
             .join("browser-extensions/chromium/_locales/ru/messages.json")
             .is_file());
-        fs::write(&firefox, "{}").unwrap();
+        fs::write(firefox, "{}").unwrap();
         assert!(install_in(&home, &config, &data, &app).is_err());
         assert!(uninstall_in(&home, &config, &data).is_err());
     }
@@ -486,17 +685,22 @@ mod tests {
         let old_data = temp.path().join("data-old");
         let new_data = temp.path().join("data-new");
         let app = temp.path().join("Downloads-Triage.AppImage");
+        fs::create_dir_all(home.join(".var/app/org.mozilla.firefox")).unwrap();
+        fs::create_dir_all(config.join("BraveSoftware/Brave-Browser")).unwrap();
         install_in(&home, &config, &old_data, &app).unwrap();
         install_in(&home, &config, &new_data, &app).unwrap();
         let wrapper = new_data.join("browser-bridge");
-        let [(firefox, _), (chromium, _), (chrome, _)] = registrations(&home, &config, &wrapper);
-        assert!(fs::read_to_string(&firefox)
-            .unwrap()
-            .contains(&wrapper.to_string_lossy().into_owned()));
+        let regs = registrations(&home, &config, &wrapper);
+        assert!(regs.len() >= 5);
+        for (path, _) in &regs {
+            assert!(fs::read_to_string(path)
+                .unwrap()
+                .contains(&wrapper.to_string_lossy().into_owned()));
+        }
         uninstall_in(&home, &config, &new_data).unwrap();
-        assert!(!firefox.exists());
-        assert!(!chromium.exists());
-        assert!(!chrome.exists());
+        for (path, _) in &regs {
+            assert!(!path.exists());
+        }
         assert!(!wrapper.exists());
     }
 

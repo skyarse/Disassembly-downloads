@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -191,7 +192,15 @@ fn follow_transfers(
         let mut found = false;
         while let Some(row) = rows.next()? {
             let before: Snapshot = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            if snapshot.same_content(&before) {
+            let matches_before = snapshot.same_content(&before)
+                || (!snapshot.directory
+                    && !before.directory
+                    && snapshot.hash == before.hash
+                    && snapshot.stamp.size == before.stamp.size
+                    && snapshot.stamp.ino == before.stamp.ino
+                    && snapshot.stamp.mtime == before.stamp.mtime
+                    && snapshot.stamp.mtime_ns == before.stamp.mtime_ns);
+            if matches_before {
                 last_id = row.get(0)?;
                 *path = from_bytes(row.get(1)?);
                 *snapshot = serde_json::from_str(&row.get::<_, String>(3)?)?;
@@ -307,19 +316,18 @@ fn recent_available(
 ) -> Result<Vec<Located>> {
     let mut seen_paths = HashSet::new();
     let mut result = Vec::new();
-    for origin in recent_origins(db, 200)? {
-        for item in locate_origins(db, history, vec![origin], &[])? {
-            if !item.available {
-                continue;
-            }
-            let Some(path) = item.path.as_ref() else {
-                continue;
-            };
-            if seen_paths.insert(path.clone()) {
-                result.push(item);
-                if result.len() >= limit {
-                    return Ok(result);
-                }
+    let located = locate_origins(db, history, recent_origins(db, 200)?, &[])?;
+    for item in located {
+        if !item.available {
+            continue;
+        }
+        let Some(path) = item.path.as_ref() else {
+            continue;
+        };
+        if seen_paths.insert(path.clone()) {
+            result.push(item);
+            if result.len() >= limit {
+                return Ok(result);
             }
         }
     }
@@ -391,12 +399,10 @@ fn require_enabled() -> Result<()> {
 
 fn hidden_count(db: &Connection, history: Option<&Connection>) -> Result<usize> {
     let mut seen_paths = HashSet::new();
-    for origin in hidden_origins(db, 200)? {
-        for item in locate_origins(db, history, vec![origin], &[])? {
-            if item.available {
-                if let Some(path) = item.path {
-                    seen_paths.insert(path);
-                }
+    for item in locate_origins(db, history, hidden_origins(db, 200)?, &[])? {
+        if item.available {
+            if let Some(path) = item.path {
+                seen_paths.insert(path);
             }
         }
     }
@@ -464,6 +470,66 @@ pub(crate) fn restore_hidden() -> Result<()> {
     restore_hidden_in(&download_origin::database()?)
 }
 
+fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    let uri = file_uri(path);
+    if host_command("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.FileManager1",
+            "--object-path",
+            "/org/freedesktop/FileManager1",
+            "--method",
+            "org.freedesktop.FileManager1.ShowItems",
+            &format!("['{uri}']"),
+            "",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        return Ok(());
+    }
+    if host_command("dolphin")
+        .args(["--select", "--"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    let lang = crate::i18n::configured_language();
+    let folder = path
+        .parent()
+        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+    host_command("xdg-open")
+        .arg(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+    Ok(())
+}
+
 pub(crate) fn show(_page: &str, id: i64) -> Result<bool> {
     require_enabled()?;
     let db = download_origin::database()?;
@@ -479,28 +545,7 @@ pub(crate) fn show(_page: &str, id: i64) -> Result<bool> {
     else {
         return Ok(false);
     };
-    if host_command("dolphin")
-        .args(["--select", "--"])
-        .arg(&path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
-        return Ok(true);
-    }
-    let lang = crate::i18n::configured_language();
-    let folder = path
-        .parent()
-        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
-    host_command("xdg-open")
-        .arg(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+    reveal_in_file_manager(&path)?;
     Ok(true)
 }
 

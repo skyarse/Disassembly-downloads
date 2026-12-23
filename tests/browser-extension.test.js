@@ -195,7 +195,7 @@ test("resolves blob and same-site downloads without attaching unrelated active t
     );
     assert.equal(
         sent[3].title,
-        "О моём перерождении в меч (второй сезон) — 6 серия"
+        "О моём перерождении в меч — S02E06"
     );
 });
 
@@ -271,8 +271,13 @@ function element() {
 async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US") {
     const elements = {
         summary: element(),
+        "open-app": element(),
         filter: element(),
+        "status-bar": element(),
         message: element(),
+        retry: element(),
+        "permission-bar": element(),
+        "grant-site": element(),
         "page-section": element(),
         "page-heading": element(),
         files: element(),
@@ -301,6 +306,11 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
     await runInNewContext(popup, { URL, TextEncoder, [globalName]: api, document });
     return {
         ...elements,
+        openAppButton: elements["open-app"],
+        statusBar: elements["status-bar"],
+        retryButton: elements.retry,
+        permissionBar: elements["permission-bar"],
+        grantSiteButton: elements["grant-site"],
         pageSection: elements["page-section"],
         pageHeading: elements["page-heading"],
         recentSection: elements["recent-section"],
@@ -454,12 +464,13 @@ test("popup uses browser history for legacy paths and separates host failures", 
     assert.equal(rejected.message.textContent, "Download origins disabled");
 });
 
-test("animevost content script parses Cyrillic episodes, DOM IDs, script data, and keeps Cyrillic slash titles", () => {
+test("animevost content script parses Cyrillic episodes, unicode escapes, seasons, and iframe HD links", () => {
     const animevost = readFileSync("browser-extension/animevost.js", "utf8");
     const sent = [];
     const makeEl = (text, attrs = {}, id = "") => ({
         textContent: text,
         id,
+        children: [],
         getAttribute: name => attrs[name] ?? null,
     });
     const fakeDocument = {
@@ -467,8 +478,11 @@ test("animevost content script parses Cyrillic episodes, DOM IDs, script data, a
         body: null,
         addEventListener() {},
         querySelector(sel) {
-            if (sel === ".shortstoryHead h1, h1") {
+            if (sel === ".shortstoryHead h1") {
                 return makeEl("О моём перерождении в меч (второй сезон) / Tensei shitara Ken deshita II [1-11 из 12]");
+            }
+            if (sel === "h1") {
+                return makeEl("Site Navbar Logo");
             }
             return null;
         },
@@ -482,7 +496,7 @@ test("animevost content script parses Cyrillic episodes, DOM IDs, script data, a
             }
             if (sel === "script:not([src])") {
                 return [
-                    makeEl('var data = {"2 серия":"1070765500", "7 серия": 133337475};'),
+                    makeEl('var data = {"2 \\u0441\\u0435\\u0440\\u0438\\u044f":"1070765500", "7 серия": 133337475};'),
                 ];
             }
             if (sel === "iframe[src]") {
@@ -491,14 +505,18 @@ test("animevost content script parses Cyrillic episodes, DOM IDs, script data, a
             return [];
         },
     };
+    const topObj = {};
     runInNewContext(animevost, {
+        top: topObj,
+        self: topObj,
         browser: { runtime: { sendMessage: msg => sent.push(msg) } },
         document: fakeDocument,
         location: { href: "https://v14.vost.pw/tip/tv/4056-tensei.html" },
         setTimeout: () => {},
     });
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].title, "О моём перерождении в меч (второй сезон)");
+    assert.equal(sent[0].title, "О моём перерождении в меч");
+    assert.equal(sent[0].season, 2);
     assert.equal(sent[0].episode, "6 серия");
     assert.equal(sent[0].episodesById["1070765499"], "1 серия");
     assert.equal(sent[0].episodesById["1070765500"], "2 серия");
@@ -506,12 +524,31 @@ test("animevost content script parses Cyrillic episodes, DOM IDs, script data, a
     assert.equal(sent[0].episodesById["133337475"], "7 серия");
     assert.equal(sent[0].episodesById["99887766"], "1 спешл");
 
+    const enSeasonSent = [];
+    runInNewContext(animevost, {
+        top: topObj,
+        self: topObj,
+        browser: { runtime: { sendMessage: msg => enSeasonSent.push(msg) } },
+        document: {
+            ...fakeDocument,
+            querySelector: sel => sel === ".shortstoryHead h1"
+                ? makeEl("Клинок, рассекающий демонов / Kimetsu no Yaiba Season 3 [1-11 из 11]")
+                : null,
+        },
+        location: { href: "https://v14.vost.pw/tip/tv/999-kny.html" },
+        setTimeout: () => {},
+    });
+    assert.equal(enSeasonSent[0].title, "Клинок, рассекающий демонов");
+    assert.equal(enSeasonSent[0].season, 3);
+
     const cyrillicSlashSent = [];
     runInNewContext(animevost, {
+        top: topObj,
+        self: topObj,
         browser: { runtime: { sendMessage: msg => cyrillicSlashSent.push(msg) } },
         document: {
             ...fakeDocument,
-            querySelector: sel => sel === ".shortstoryHead h1, h1"
+            querySelector: sel => sel === ".shortstoryHead h1"
                 ? makeEl("Фейт / Ночь схватки [1-24 из 24]")
                 : null,
         },
@@ -519,6 +556,98 @@ test("animevost content script parses Cyrillic episodes, DOM IDs, script data, a
         setTimeout: () => {},
     });
     assert.equal(cyrillicSlashSent[0].title, "Фейт / Ночь схватки");
+    assert.equal(cyrillicSlashSent[0].season, 0);
+
+    // Iframe (frame5.php) sends playId + 720p download link numeric IDs
+    const frameSent = [];
+    runInNewContext(animevost, {
+        top: {},
+        self: {},
+        browser: { runtime: { sendMessage: msg => frameSent.push(msg) } },
+        document: {
+            body: null,
+            addEventListener() {},
+            querySelectorAll: sel => sel.includes("a[href]")
+                ? [makeEl("720p (HD)", { href: "https://hd.vost.pw/_999888777.mp4" })]
+                : [],
+        },
+        location: { href: "https://v14.vost.pw/frame5.php?play=133337474" },
+        setTimeout: () => {},
+    });
+    assert.equal(frameSent.length, 1);
+    assert.equal(frameSent[0].type, "frame_media");
+    assert.equal(frameSent[0].playId, "133337474");
+    assert.deepEqual(JSON.parse(JSON.stringify(frameSent[0].downloadIds)), ["999888777"]);
+});
+
+test("background maps frame5 HD download IDs to S02E06, defaults season 1 to S01E, and supports Chrome MV3 sendResponse", async () => {
+    const sent = [];
+    const pageUrl = "https://v14.vost.pw/tip/tv/4056-tensei.html";
+    const run = start("chrome", {
+        id: 7,
+        filename: "/home/user/Downloads/_999888777.mp4",
+        url: "https://cdn-unrelated.example/_999888777.mp4",
+        referrer: "",
+        fileSize: 200000000,
+    }, async (_, payload) => {
+        sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, [
+        { url: pageUrl, title: "О моём перерождении в меч", active: true, lastAccessed: 500 },
+    ]);
+
+    const metaReply = await new Promise(resolve => {
+        const keepOpen = run.onMessage({
+            type: "page_meta",
+            url: pageUrl,
+            title: "О моём перерождении в меч",
+            season: 2,
+            episode: "7 серия",
+            episodesById: { "133337474": "6 серия", "133337475": "7 серия" },
+        }, { tab: { url: pageUrl, incognito: false } }, resolve);
+        assert.equal(keepOpen, true);
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(metaReply)), { ok: true });
+
+    const frameReply = await new Promise(resolve => {
+        const keepOpen = run.onMessage({
+            type: "frame_media",
+            playId: "133337474",
+            downloadIds: ["999888777"],
+        }, { tab: { url: pageUrl, incognito: false } }, resolve);
+        assert.equal(keepOpen, true);
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(frameReply)), { ok: true });
+
+    await run.onCreated({ id: 7, incognito: false });
+    await run.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(sent[0].page, pageUrl);
+    assert.equal(sent[0].title, "О моём перерождении в меч — S02E06");
+
+    // Season 1 defaults cleanly to S01E03, and OVA stays intact
+    const s1Sent = [];
+    const s1Url = "https://animevost.org/tip/tv/100-show.html";
+    const s1Run = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/555444333.mp4",
+        url: "https://d2.vost.pw/555444333.mp4",
+        referrer: "https://animevost.org/frame5.php?play=555444333",
+        fileSize: 100000,
+    }, async (_, payload) => {
+        s1Sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, [{ url: s1Url, title: "Новое аниме", active: true, lastAccessed: 100 }]);
+    await new Promise(resolve => s1Run.onMessage({
+        type: "page_meta",
+        url: s1Url,
+        title: "Новое аниме",
+        season: 0,
+        episode: "3 серия",
+        episodesById: { "555444333": "3 серия" },
+    }, { tab: { url: s1Url, incognito: false } }, resolve));
+    await s1Run.onCreated({ id: 7, incognito: false });
+    await s1Run.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(s1Sent[0].title, "Новое аниме — S01E03");
 });
 
 test("background keeps closed-tab specific referrer, avoids episode on images, and handles fast completion race", async () => {
@@ -594,4 +723,39 @@ test("popup keeps filter input accessible when hiding drops total below 5 during
     ui.filter.input();
     assert.equal(ui.recent.children.length, 4);
     assert.equal(ui.filter.hidden, true);
+});
+
+test("popup filters by source domain, offers retry on failure, and opens the desktop app", async () => {
+    let failFirst = true;
+    const actions = [];
+    const ui = await openPopup("about:newtab", async (_, request) => {
+        actions.push(request.action);
+        if (failFirst) {
+            failFirst = false;
+            throw new Error("socket offline");
+        }
+        if (request.action === "open_app") return { ok: true };
+        return {
+            ok: true,
+            legacy_urls: [],
+            files: [],
+            recent: [
+                { id: 1, name: "a.mp4", folder: "Video", page: "https://v14.vost.pw/tip/tv/1.html", available: true },
+                { id: 2, name: "b.zip", folder: "Docs", page: "https://github.com/org/repo", available: true },
+                { id: 3, name: "c.zip", folder: "Docs", page: "https://example.org/c", available: true },
+                { id: 4, name: "d.zip", folder: "Docs", page: "https://example.org/d", available: true },
+                { id: 5, name: "e.zip", folder: "Docs", page: "https://example.org/e", available: true },
+            ],
+            hidden_count: 0,
+        };
+    });
+    assert.equal(ui.retryButton.hidden, false);
+    await ui.retryButton.click();
+    assert.equal(ui.retryButton.hidden, true);
+    assert.equal(ui.openAppButton.hidden, false);
+    ui.filter.value = "vost.pw";
+    ui.filter.input();
+    assert.equal(ui.recent.children.length, 1);
+    await ui.openAppButton.click();
+    assert.deepEqual(actions, ["list_downloads", "list_downloads", "open_app"]);
 });
