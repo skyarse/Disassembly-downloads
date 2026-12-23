@@ -17,9 +17,40 @@ else
     gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes
 fi
 
-gh release upload "$tag" --clobber \
-    dist/Downloads-Triage-x86_64.AppImage dist/Downloads-Triage-x86_64.AppImage.zsync \
-    dist/SHA256SUMS dist/SOURCE_COMMIT dist/BUILD_TOOLS.json dist/Cargo.lock dist/screenshot.png
+assets=(
+    dist/Downloads-Triage-x86_64.AppImage
+    dist/Downloads-Triage-x86_64.AppImage.zsync
+    dist/SHA256SUMS
+    dist/SOURCE_COMMIT
+    dist/BUILD_TOOLS.json
+    dist/Cargo.lock
+    dist/screenshot.png
+)
+
+if [[ -n "${AMO_JWT_ISSUER:-}" && -n "${AMO_JWT_SECRET:-}" ]]; then
+    if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'downloads-triage-firefox.xpi'; then
+        gh release download "$tag" --dir dist --clobber \
+            --pattern 'downloads-triage-firefox.xpi' \
+            --pattern 'updates.json'
+    else
+        bash scripts/package-extension.sh
+    fi
+    test -f dist/downloads-triage-firefox.xpi
+    test -f dist/updates.json
+    (
+        cd dist
+        grep -vE ' (downloads-triage-firefox\.xpi|updates\.json)$' SHA256SUMS > SHA256SUMS.tmp || true
+        sha256sum downloads-triage-firefox.xpi updates.json >> SHA256SUMS.tmp
+        mv SHA256SUMS.tmp SHA256SUMS
+        sha256sum --check SHA256SUMS
+    )
+    assets+=(
+        dist/downloads-triage-firefox.xpi
+        dist/updates.json
+    )
+fi
+
+gh release upload "$tag" --clobber "${assets[@]}"
 notes=()
 if [[ -f "scripts/release-notes/$tag.md" ]]; then
     notes=(--notes-file "scripts/release-notes/$tag.md")

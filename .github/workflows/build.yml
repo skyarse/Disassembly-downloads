@@ -61,6 +61,8 @@ jobs:
         run: cargo test --locked
       - name: Test download source extension
         run: node --test tests/browser-extension.test.js
+      - name: Lint Firefox browser extension
+        run: bash scripts/package-extension.sh --lint
       - name: Build desktop application
         run: cargo build --release --locked
       - name: Smoke test QML
@@ -109,7 +111,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [linux, security]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -125,4 +127,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.linux.outputs.release_version }}
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: bash scripts/publish-release.sh
