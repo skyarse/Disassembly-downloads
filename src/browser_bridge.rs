@@ -88,14 +88,18 @@ enum Request {
 pub(crate) fn is_valid_flatpak_id(id: &str) -> bool {
     !id.is_empty()
         && id.contains('.')
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 pub(crate) fn flatpak_app_id() -> Option<String> {
     if !Path::new("/.flatpak-info").is_file() {
         return None;
     }
-    std::env::var("FLATPAK_ID").ok().filter(|id| is_valid_flatpak_id(id))
+    std::env::var("FLATPAK_ID")
+        .ok()
+        .filter(|id| is_valid_flatpak_id(id))
 }
 
 pub(crate) fn host_config_dir() -> Option<PathBuf> {
