@@ -152,11 +152,38 @@ function stripSeasonFromTitle(title) {
     return String(title || "")
         .replace(/\s*\(\s*(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*\)/giu, "")
         .replace(/\s*\[\s*(?:тв|tv)[-\s]?\d{1,2}\s*\]/giu, "")
+        .replace(/\s*\(\s*(?:тв|tv)[-\s]?\d{1,2}\s*\)/giu, "")
         .replace(/\s*\(\s*(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*\)/gi, "")
         .replace(/(?:\s+[-–—:]?)?\s+(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*$/iu, "")
         .replace(/(?:\s+[-–—:]?)?\s+(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*$/i, "")
         .replace(/\s+/g, " ")
         .trim();
+}
+
+function isLatinSegment(segment) {
+    const bare = stripSeasonFromTitle(segment)
+        .replace(/\s*\(\s*(?:фильм|спешл|ова|ova)\s*\d*\s*\)/giu, "")
+        .trim();
+    return /[A-Za-z]/.test(bare) && !/[А-Яа-яЁё]/.test(bare);
+}
+
+function stripForeignTitle(cleaned) {
+    const parts = cleaned.split(/\s*\/\s*/).map(part => part.trim()).filter(Boolean);
+    let display = cleaned;
+    if (parts.length >= 2 && /[А-Яа-яЁё]/.test(parts[0])) {
+        const kept = [parts[0]];
+        for (let i = 1; i < parts.length; i++) {
+            if (isLatinSegment(parts[i])) break;
+            kept.push(parts[i]);
+        }
+        display = kept.join(" / ");
+    }
+    const stripped = stripSeasonFromTitle(display);
+    const noLatinTail = stripped.replace(
+        /^([А-Яа-яЁё][^A-Za-z]*?[А-Яа-яЁё0-9»)"'])\s+(?:[A-Za-z][A-Za-z0-9'’!.:-]*\s+){1,}[A-Za-z][A-Za-z0-9'’!.:-]*$/u,
+        "$1"
+    ).trim();
+    return noLatinTail || stripped || display;
 }
 
 function parseEpisodeNumber(episodeLabel) {
@@ -173,18 +200,17 @@ function parseEpisodeNumber(episodeLabel) {
 function formatSeriesTitle(rawTitle, explicitSeason, episodeLabel) {
     const title = String(rawTitle || "").trim();
     if (!title) return "";
-    if (!episodeLabel) return title;
+    if (!episodeLabel) return stripForeignTitle(title);
     const epNum = parseEpisodeNumber(episodeLabel);
     if (epNum !== null) {
         const seasonNum = (Number.isInteger(explicitSeason) && explicitSeason > 0)
             ? explicitSeason
             : (extractSeasonFromTitle(title) || 1);
-        const base = stripSeasonFromTitle(title) || title;
-        const s = String(seasonNum).padStart(2, "0");
+        const base = stripForeignTitle(title);
         const e = String(epNum).padStart(2, "0");
-        return `${base} — S${s}E${e}`;
+        return `${base} — ${seasonNum} сезон ${e} серия`;
     }
-    return `${title} — ${episodeLabel}`;
+    return `${stripForeignTitle(title)} — ${episodeLabel}`;
 }
 
 function siteKey(hostname) {
@@ -567,21 +593,16 @@ async function resolveTitle(page, item, tabs) {
     const matchedTab = tabs.find(tab => tab.url === page && tab.title);
     if (!matchedTab) return "";
     const cleaned = cleanTabTitle(matchedTab.title);
-    const slash = cleaned.indexOf(" / ");
-    let base = cleaned;
     let season = extractSeasonFromTitle(cleaned);
-    if (slash > 2) {
-        const left = cleaned.slice(0, slash).trim();
-        const right = cleaned.slice(slash + 3).trim();
-        if (/[А-Яа-яЁё]/.test(left) && !/[А-Яа-яЁё]/.test(right)) {
-            base = left;
-            if (!season) season = extractSeasonFromTitle(right);
-        }
+    const base = stripForeignTitle(cleaned);
+    if (!season) {
+        const leftNum = base.match(/\s([2-9])$/);
+        if (leftNum) season = parseInt(leftNum[1], 10);
     }
     if (base && matchedEpisode) {
         return formatSeriesTitle(base, season, matchedEpisode);
     }
-    return cleaned || matchedTab.title;
+    return base || cleaned || matchedTab.title;
 }
 
 let lastBackgroundError = "";

@@ -62,6 +62,7 @@
         return String(title || "")
             .replace(/\s*\(\s*(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*\)/giu, "")
             .replace(/\s*\[\s*(?:тв|tv)[-\s]?\d{1,2}\s*\]/giu, "")
+            .replace(/\s*\(\s*(?:тв|tv)[-\s]?\d{1,2}\s*\)/giu, "")
             .replace(/\s*\(\s*(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*\)/gi, "")
             .replace(/(?:\s+[-–—:]?)?\s+(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*$/iu, "")
             .replace(/(?:\s+[-–—:]?)?\s+(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*$/i, "")
@@ -69,28 +70,44 @@
             .trim();
     }
 
+    function isLatinSegment(segment) {
+        const bare = stripSeasonSuffix(segment)
+            .replace(/\s*\(\s*(?:фильм|спешл|ова|ova)\s*\d*\s*\)/giu, "")
+            .trim();
+        return /[A-Za-z]/.test(bare) && !/[А-Яа-яЁё]/.test(bare);
+    }
+
+    function stripForeignTitle(cleaned) {
+        const parts = cleaned.split(/\s*\/\s*/).map(part => part.trim()).filter(Boolean);
+        let display = cleaned;
+        if (parts.length >= 2 && /[А-Яа-яЁё]/.test(parts[0])) {
+            const kept = [parts[0]];
+            for (let i = 1; i < parts.length; i++) {
+                if (isLatinSegment(parts[i])) break;
+                kept.push(parts[i]);
+            }
+            display = kept.join(" / ");
+        }
+        const stripped = stripSeasonSuffix(display);
+        const noLatinTail = stripped.replace(
+            /^([А-Яа-яЁё][^A-Za-z]*?[А-Яа-яЁё0-9»)"'])\s+(?:[A-Za-z][A-Za-z0-9'’!.:-]*\s+){1,}[A-Za-z][A-Za-z0-9'’!.:-]*$/u,
+            "$1"
+        ).trim();
+        return noLatinTail || stripped || display;
+    }
+
     function extractTitleAndSeason() {
         const heading = document.querySelector(".shortstoryHead h1") || document.querySelector("h1");
         const raw = heading?.textContent || document.title || "";
         const cleaned = cleanTitle(raw);
         if (!cleaned) return { title: "", season: 0 };
-        let display = cleaned;
         let season = extractSeasonNumber(cleaned);
-        const slash = cleaned.indexOf(" / ");
-        if (slash > 2) {
-            const left = cleaned.slice(0, slash).trim();
-            const right = cleaned.slice(slash + 3).trim();
-            if (/[А-Яа-яЁё]/.test(left) && !/[А-Яа-яЁё]/.test(right)) {
-                display = left;
-                if (!season) season = extractSeasonNumber(right);
-                if (!season) {
-                    const leftNum = left.match(/\s([2-9])$/);
-                    if (leftNum) season = parseInt(leftNum[1], 10);
-                }
-            }
+        const title = stripForeignTitle(cleaned);
+        if (!season) {
+            const leftNum = title.match(/\s([2-9])$/);
+            if (leftNum) season = parseInt(leftNum[1], 10);
         }
-        const stripped = stripSeasonSuffix(display);
-        return { title: stripped || display, season };
+        return { title, season };
     }
 
     function extractEpisodeText(element) {
