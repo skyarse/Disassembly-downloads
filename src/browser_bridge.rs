@@ -17,6 +17,34 @@ use crate::core::{download_origin, reverse_download};
 
 const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 const MAX_RESPONSE_SIZE: usize = 900 * 1024;
+const SOCKET_PROXY_PY: &str = r#"import socket, struct, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+try:
+    s.connect(sys.argv[1])
+except OSError:
+    sys.exit(75)
+hdr = sys.stdin.buffer.read(4)
+if len(hdr) < 4:
+    sys.exit(1)
+n = struct.unpack("=I", hdr)[0]
+body = sys.stdin.buffer.read(n)
+if len(body) < n:
+    sys.exit(1)
+s.sendall(hdr + body)
+def rx(k):
+    b = bytearray()
+    while len(b) < k:
+        c = s.recv(k - len(b))
+        if not c:
+            sys.exit(1)
+        b.extend(c)
+    return bytes(b)
+rh = rx(4)
+rn = struct.unpack("=I", rh)[0]
+sys.stdout.buffer.write(rh + rx(rn))
+sys.stdout.buffer.flush()
+"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,28 +355,13 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
          {WRAPPER_MARKER}\n\
          SOCK='{quoted_socket}'\n\
          if [ -S \"$SOCK\" ] && command -v python3 >/dev/null 2>&1; then\n\
-           python3 -c 'import socket,struct,sys\n\
-s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n\
-s.settimeout(10)\n\
-try: s.connect(sys.argv[1])\n\
-except OSError: sys.exit(75)\n\
-hdr=sys.stdin.buffer.read(4)\n\
-if len(hdr)<4: sys.exit(1)\n\
-n=struct.unpack(\"=I\",hdr)[0]\n\
-body=sys.stdin.buffer.read(n)\n\
-if len(body)<n: sys.exit(1)\n\
-s.sendall(hdr+body)\n\
-def rx(k):\n\
- b=bytearray()\n\
- while len(b)<k:\n\
-  c=s.recv(k-len(b))\n\
-  if not c: sys.exit(1)\n\
-  b.extend(c)\n\
- return bytes(b)\n\
-rh=rx(4)\n\
-rn=struct.unpack(\"=I\",rh)[0]\n\
-sys.stdout.buffer.write(rh+rx(rn))\n\
-sys.stdout.buffer.flush()' \"$SOCK\" && exit 0\n\
+           python3 -c '{SOCKET_PROXY_PY}' \"$SOCK\"\n\
+           rc=$?\n\
+           if [ \"$rc\" -eq 0 ]; then\n\
+             exit 0\n\
+           elif [ \"$rc\" -ne 75 ]; then\n\
+             exit \"$rc\"\n\
+           fi\n\
          fi\n\
          if [ -f /.flatpak-info ]; then\n\
            export XDG_DATA_HOME='{quoted_data_home}'\n\
@@ -739,5 +752,77 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"1");
+    }
+
+    #[test]
+    fn wrapper_proxies_through_daemon_socket_without_invoking_fallback() {
+        assert!(!SOCKET_PROXY_PY.contains('\''));
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = home.join(".config");
+        let data = home.join(".local/share/downloads-triage");
+        let fallback = temp.path().join("Fallback.AppImage");
+        let wrapper = data.join("browser-bridge");
+
+        fs::write(
+            &fallback,
+            b"#!/bin/sh\necho FALLBACK_INVOKED >&2\nexit 99\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
+        install_in(&home, &config, &data, &fallback).unwrap();
+
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::sync_channel(4);
+        let shared_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(cmd_tx)));
+
+        let payload = br#"{"action":"open_app"}"#;
+        let mut frame = (payload.len() as u32).to_ne_bytes().to_vec();
+        frame.extend_from_slice(payload);
+
+        {
+            let _ipc = crate::ipc::DaemonIpc::start(&data, ui_tx, shared_tx).unwrap();
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg(&wrapper)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(&frame).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "wrapper failed: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                output.stderr.is_empty(),
+                "unexpected stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.stdout.len() > 4);
+            let len = u32::from_ne_bytes(output.stdout[..4].try_into().unwrap()) as usize;
+            assert_eq!(output.stdout.len(), 4 + len);
+            let reply: Value = serde_json::from_slice(&output.stdout[4..]).unwrap();
+            assert_eq!(reply["ok"], true);
+            let msg = ui_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(msg, r#"{"ipc_action":"show"}"#);
+        }
+
+        // After daemon exits, wrapper falls back to executable cleanly.
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&wrapper)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&frame).unwrap();
+        let fallback_out = child.wait_with_output().unwrap();
+        assert_eq!(fallback_out.status.code(), Some(99));
+        assert!(String::from_utf8_lossy(&fallback_out.stderr).contains("FALLBACK_INVOKED"));
     }
 }

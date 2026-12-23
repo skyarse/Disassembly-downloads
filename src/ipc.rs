@@ -12,7 +12,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
@@ -21,6 +21,43 @@ use std::{
 
 const MAX_FRAME_SIZE: usize = 256 * 1024;
 const MAX_RESPONSE_SIZE: usize = 900 * 1024;
+const MAX_CONCURRENT_IPC: usize = 16;
+
+struct ActiveGuard(Arc<AtomicUsize>);
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn handle_connection(
+    mut stream: UnixStream,
+    ui_results: &mpsc::Sender<String>,
+    engine_commands: &Arc<Mutex<Option<mpsc::SyncSender<String>>>>,
+) {
+    if !verify_peer_uid(&stream) {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(payload) = read_frame(&mut stream) else {
+        return;
+    };
+    let (reply, recorded, open_app) = crate::browser_bridge::handle_frame(&payload);
+    if open_app {
+        let _ = ui_results.send(r#"{"ipc_action":"show"}"#.to_string());
+    }
+    if recorded {
+        if let Ok(guard) = engine_commands.lock() {
+            if let Some(sender) = guard.as_ref() {
+                let _ = sender.try_send(r#"{"op":"scan"}"#.to_string());
+            }
+        }
+    }
+    if let Ok(encoded) = serde_json::to_vec(&reply) {
+        let _ = write_frame(&mut stream, &encoded);
+    }
+}
 
 pub fn default_socket_path() -> Option<PathBuf> {
     let data = dirs::data_local_dir()?.join("downloads-triage");
@@ -138,35 +175,28 @@ impl DaemonIpc {
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = shutdown.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         let thread = std::thread::spawn(move || {
             for incoming in listener.incoming() {
                 if flag.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut stream) = incoming else {
+                let Ok(stream) = incoming else {
                     continue;
                 };
-                if !verify_peer_uid(&stream) {
-                    continue;
-                }
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                let Ok(payload) = read_frame(&mut stream) else {
-                    continue;
-                };
-                let (reply, recorded, open_app) = crate::browser_bridge::handle_frame(&payload);
-                if open_app {
-                    let _ = ui_results.send(r#"{"ipc_action":"show"}"#.to_string());
-                }
-                if recorded {
-                    if let Ok(guard) = engine_commands.lock() {
-                        if let Some(sender) = guard.as_ref() {
-                            let _ = sender.try_send(r#"{"op":"scan"}"#.to_string());
-                        }
-                    }
-                }
-                if let Ok(encoded) = serde_json::to_vec(&reply) {
-                    let _ = write_frame(&mut stream, &encoded);
+                if active.fetch_add(1, Ordering::AcqRel) < MAX_CONCURRENT_IPC {
+                    let active_guard = ActiveGuard(active.clone());
+                    let ui = ui_results.clone();
+                    let cmds = engine_commands.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("ipc-conn".into())
+                        .spawn(move || {
+                            let _guard = active_guard;
+                            handle_connection(stream, &ui, &cmds);
+                        });
+                } else {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    handle_connection(stream, &ui_results, &engine_commands);
                 }
             }
         });
