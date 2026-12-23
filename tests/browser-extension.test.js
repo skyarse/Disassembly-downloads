@@ -231,6 +231,11 @@ test("browser manifests agree with the native messaging allowlist and locale cat
         .digest("hex").slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
     assert.ok(bridge.includes('"' + chromiumId + '"'));
     assert.ok(bridge.includes('"' + firefox.browser_specific_settings.gecko.id + '"'));
+    assert.equal(firefox.version, chromium.version);
+    assert.equal(
+        firefox.browser_specific_settings.gecko.update_url,
+        "https://github.com/skyarse/Disassembly-downloads/releases/latest/download/updates.json"
+    );
     assert.deepEqual(firefox.permissions, ["downloads", "nativeMessaging", "storage", "tabs"]);
     assert.deepEqual(chromium.permissions, ["downloads", "nativeMessaging", "storage", "tabs"]);
     assert.deepEqual(firefox.host_permissions, ["https://*.animevost.org/*", "https://*.vost.pw/*"]);
