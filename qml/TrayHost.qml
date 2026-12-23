@@ -49,6 +49,10 @@ Item {
         id: worker
         onFinished: {
             let reply = JSON.parse(response)
+            if (reply.ipc_action === "show") {
+                host.openQueue()
+                return
+            }
             if (reply.strings) host.strings = reply.strings
             if (reply.config) {
                 host.mode = reply.config.mode
@@ -107,12 +111,12 @@ Item {
         })
         onActivated: function(reason) {
             if (reason !== Platform.SystemTrayIcon.Trigger && reason !== Platform.SystemTrayIcon.DoubleClick) return
-            if (host.lifecycleTest && worker.windowRunning() && host.testOpens <= 10) worker.sendWindow('{"window_action":"close"}')
+            if (worker.windowRunning() && (!host.lifecycleTest || host.testOpens <= 10)) worker.sendWindow('{"window_action":"close"}')
             else host.openQueue()
         }
         menu: Platform.Menu {
             Platform.MenuItem { text: host.tr("tray.open_queue"); onTriggered: host.openQueue() }
-            Platform.MenuItem { text: host.tr("tray.open_downloads"); enabled: host.configured; onTriggered: Qt.openUrlExternally("file://" + host.root.split("/").map(encodeURIComponent).join("/")) }
+            Platform.MenuItem { text: host.tr("tray.open_downloads"); enabled: host.configured; onTriggered: worker.request(JSON.stringify({op: "open_external", path: host.root})) }
             Platform.MenuSeparator {}
             Platform.MenuItem {
                 text: host.tr(host.mode === "automatic" ? "tray.pause" : host.mode === "manual" ? "mode.btn.enable_auto" : "tray.resume")

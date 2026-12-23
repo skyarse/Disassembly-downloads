@@ -4,6 +4,26 @@
 
     const EPISODE_RE = /(?:^|[^\p{L}\p{N}_])(?:\d+\s*(?:серия|серии|эпизод|ova|ова|спешл|special|фильм)|(?:серия|эпизод|ova|ова|спешл|special)\s*\d+)(?=$|[^\p{L}\p{N}_])/iu;
 
+    const RU_ORDINALS = {
+        "первый": 1, "1-й": 1, "1й": 1,
+        "второй": 2, "2-й": 2, "2й": 2,
+        "третий": 3, "3-й": 3, "3й": 3,
+        "четвертый": 4, "четвёртый": 4, "4-й": 4, "4й": 4,
+        "пятый": 5, "5-й": 5, "5й": 5,
+        "шестой": 6, "6-й": 6, "6й": 6,
+        "седьмой": 7, "7-й": 7, "7й": 7,
+        "восьмой": 8, "8-й": 8, "8й": 8,
+        "девятый": 9, "9-й": 9, "9й": 9,
+        "десятый": 10, "10-й": 10, "10й": 10,
+    };
+    const ROMAN = { II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
+
+    function decodeUnicodeEscapes(text) {
+        return String(text || "").replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
+            String.fromCharCode(parseInt(hex, 16))
+        );
+    }
+
     function cleanTitle(raw) {
         return String(raw || "")
             .replace(/\s*\[\d+\s*[-–—]\s*\d+\s*из\s*\d+\+?\].*$/i, "")
@@ -14,20 +34,63 @@
             .trim();
     }
 
-    function extractTitle() {
-        const heading = document.querySelector(".shortstoryHead h1, h1");
+    function extractSeasonNumber(raw) {
+        const text = String(raw || "");
+        const lower = text.toLowerCase();
+        const ruWord = lower.match(/\b(первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}-?й)\s+сезон\b/u)
+            || lower.match(/(?:^|[^\p{L}\p{N}])(первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}-?й)\s+сезон(?=$|[^\p{L}\p{N}])/u);
+        if (ruWord && RU_ORDINALS[ruWord[1]]) return RU_ORDINALS[ruWord[1]];
+        const ruNum = lower.match(/(?:^|[^\p{L}\p{N}])(\d{1,2})\s+сезон(?=$|[^\p{L}\p{N}])/u)
+            || lower.match(/(?:^|[^\p{L}\p{N}])сезон\s*(\d{1,2})(?=$|[^\p{L}\p{N}])/u);
+        if (ruNum) {
+            const n = parseInt(ruNum[1], 10);
+            if (n >= 1 && n <= 99) return n;
+        }
+        const enSeason = lower.match(/\bseason\s*(\d{1,2})\b/i)
+            || lower.match(/\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i)
+            || lower.match(/(?:^|[^\p{L}\p{N}])(?:tv|тв)[-\s]?(\d{1,2})(?=$|[^\p{L}\p{N}])/u);
+        if (enSeason) {
+            const n = parseInt(enSeason[1], 10);
+            if (n >= 1 && n <= 99) return n;
+        }
+        const roman = text.match(/(?:^|[\s:(])(II|III|IV|V|VI|VII|VIII|IX|X)(?:\s*\)|$)/);
+        if (roman && ROMAN[roman[1]]) return ROMAN[roman[1]];
+        return 0;
+    }
+
+    function stripSeasonSuffix(title) {
+        return String(title || "")
+            .replace(/\s*\(\s*(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*\)/giu, "")
+            .replace(/\s*\[\s*(?:тв|tv)[-\s]?\d{1,2}\s*\]/giu, "")
+            .replace(/\s*\(\s*(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*\)/gi, "")
+            .replace(/(?:\s+[-–—:]?)?\s+(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*$/iu, "")
+            .replace(/(?:\s+[-–—:]?)?\s+(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*$/i, "")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+
+    function extractTitleAndSeason() {
+        const heading = document.querySelector(".shortstoryHead h1") || document.querySelector("h1");
         const raw = heading?.textContent || document.title || "";
         const cleaned = cleanTitle(raw);
-        if (!cleaned) return "";
+        if (!cleaned) return { title: "", season: 0 };
+        let display = cleaned;
+        let season = extractSeasonNumber(cleaned);
         const slash = cleaned.indexOf(" / ");
         if (slash > 2) {
             const left = cleaned.slice(0, slash).trim();
             const right = cleaned.slice(slash + 3).trim();
             if (/[А-Яа-яЁё]/.test(left) && !/[А-Яа-яЁё]/.test(right)) {
-                return left;
+                display = left;
+                if (!season) season = extractSeasonNumber(right);
+                if (!season) {
+                    const leftNum = left.match(/\s([2-9])$/);
+                    if (leftNum) season = parseInt(leftNum[1], 10);
+                }
             }
         }
-        return cleaned;
+        const stripped = stripSeasonSuffix(display);
+        return { title: stripped || display, season };
     }
 
     function extractEpisodeText(element) {
@@ -69,9 +132,11 @@
             }
         }
 
-        const scriptPattern = /["']([^"']{1,48})["']\s*:\s*["']?(\d{5,})["']?/g;
+        const scriptPattern = /["']([^"']{1,64})["']\s*:\s*["']?(\d{5,})["']?/g;
         for (const script of document.querySelectorAll("script:not([src])")) {
-            const text = script.textContent || "";
+            const rawText = script.textContent || "";
+            if (!rawText) continue;
+            const text = rawText.includes("\\u") ? decodeUnicodeEscapes(rawText) : rawText;
             const lower = text.toLowerCase();
             if (
                 !lower.includes("серия")
@@ -96,6 +161,28 @@
         return map;
     }
 
+    function collectFrameDownloadIds() {
+        const ids = new Set();
+        const addFrom = value => {
+            const text = String(value || "");
+            const re = /\/[_-]?(\d{5,})(?:\.(?:mp4|mkv|webm|avi|m3u8)|[?#]|$)/gi;
+            let m;
+            while ((m = re.exec(text)) !== null) {
+                ids.add(m[1]);
+            }
+        };
+        for (const el of document.querySelectorAll("a[href], source[src], video[src]")) {
+            addFrom(el.getAttribute?.("href") || el.getAttribute?.("src") || "");
+        }
+        for (const script of document.querySelectorAll("script:not([src])")) {
+            const text = script.textContent || "";
+            if (text.includes(".mp4") || text.includes("720") || text.includes("480")) {
+                addFrom(text);
+            }
+        }
+        return [...ids].slice(0, 40);
+    }
+
     function detectActiveEpisode(episodesById) {
         for (const frame of document.querySelectorAll("iframe[src]")) {
             const src = frame.getAttribute("src") || "";
@@ -118,13 +205,18 @@
             const ep = extractEpisodeText(el);
             if (ep) return ep;
         }
-        const buttons = [...document.querySelectorAll("#items div, #items span, #items a, .epizode")];
+        const leafButtons = [...document.querySelectorAll("#items .epizode, .epizode")]
+            .filter(el => extractEpisodeText(el));
+        const buttons = leafButtons.length >= 2
+            ? leafButtons
+            : [...document.querySelectorAll("#items div, #items span, #items a")]
+                .filter(el => el.children?.length === 0 && extractEpisodeText(el));
         if (buttons.length >= 2) {
             const styles = buttons.map(el => ({
                 el,
                 ep: extractEpisodeText(el),
                 bg: globalThis.getComputedStyle ? getComputedStyle(el).backgroundColor : "",
-            })).filter(item => item.ep);
+            })).filter(item => item.ep && item.bg && item.bg !== "rgba(0, 0, 0, 0)" && item.bg !== "transparent");
             if (styles.length >= 2) {
                 const counts = new Map();
                 for (const item of styles) {
@@ -137,14 +229,46 @@
         return "";
     }
 
+    let isTopFrame = true;
+    try {
+        isTopFrame = globalThis.top === globalThis.self;
+    } catch {
+        isTopFrame = false;
+    }
+
     let lastSent = "";
+
+    function reportFrame(extraId = "") {
+        const href = String(globalThis.location?.href || "");
+        const playMatch = href.match(/[?&]play=(\d{5,})(?:[&#]|$)/);
+        const playId = playMatch ? playMatch[1] : "";
+        const downloadIds = collectFrameDownloadIds();
+        if (extraId && !downloadIds.includes(extraId)) downloadIds.unshift(extraId);
+        if (!playId && !downloadIds.length) return;
+        const signature = JSON.stringify(["frame", playId, downloadIds]);
+        if (signature === lastSent) return;
+        lastSent = signature;
+        try {
+            api.runtime.sendMessage({
+                type: "frame_media",
+                playId,
+                downloadIds,
+            });
+        } catch {}
+    }
+
     function report(explicitEpisode = "") {
-        const title = extractTitle();
+        if (!isTopFrame) {
+            reportFrame();
+            return;
+        }
+        const { title, season } = extractTitleAndSeason();
         const episodesById = collectEpisodesById();
         const episode = explicitEpisode || detectActiveEpisode(episodesById);
+        const downloadIds = collectFrameDownloadIds();
         if (!title && !episode && !Object.keys(episodesById).length) return;
         const url = String(globalThis.location?.href || "");
-        const signature = JSON.stringify([url, title, episode, episodesById]);
+        const signature = JSON.stringify([url, title, season, episode, episodesById, downloadIds]);
         if (signature === lastSent) return;
         lastSent = signature;
         try {
@@ -152,13 +276,21 @@
                 type: "page_meta",
                 url,
                 title,
+                season,
                 episode,
                 episodesById,
+                downloadIds,
             });
         } catch {}
     }
 
     document.addEventListener("click", event => {
+        if (!isTopFrame) {
+            const link = event.target?.closest?.("a[href]");
+            const id = link ? extractNumericId(link.getAttribute?.("href") || "") : "";
+            reportFrame(id);
+            return;
+        }
         const target = event.target?.closest?.(".epizode, #items div, #items span, #items a, button, a");
         const ep = extractEpisodeText(target);
         if (ep) {
@@ -182,7 +314,7 @@
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ["src", "class"],
+            attributeFilter: ["src", "class", "style"],
         });
     }
 

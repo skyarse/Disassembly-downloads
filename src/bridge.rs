@@ -79,11 +79,22 @@ impl Default for BackendRust {
         let window_open = Arc::new(AtomicBool::new(false));
         let worker_window = window_open.clone();
         let worker_guard = pause_guard.clone();
+        let ipc_commands = sender.clone();
+        let ipc_results = results.clone();
         let worker = std::thread::spawn(move || {
             let mut engine = crate::core::Engine::open_default();
-            if let Ok(engine) = &mut engine {
-                engine.set_pause_guard(worker_guard);
-            }
+            let _ipc = match &mut engine {
+                Ok(engine) => {
+                    engine.set_pause_guard(worker_guard);
+                    crate::ipc::DaemonIpc::start(
+                        engine.state_directory(),
+                        ipc_results,
+                        ipc_commands,
+                    )
+                    .ok()
+                }
+                Err(_) => None,
+            };
             let interval = Duration::from_secs(15);
             let mut next_tick = Instant::now() + interval;
             loop {

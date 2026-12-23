@@ -12,6 +12,85 @@ pub fn video(path: &Path) -> bool {
     })
 }
 
+pub fn is_media_or_subtitle(path: &Path) -> bool {
+    video(path) || subtitle_stem(path).is_some()
+}
+
+fn format_season_number(n: u32) -> Option<String> {
+    (1..=99).contains(&n).then(|| format!("{n:02}"))
+}
+
+fn natural_season(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let ordinals: &[(&str, u32)] = &[
+        ("первый", 1),
+        ("1й", 1),
+        ("1st", 1),
+        ("второй", 2),
+        ("2й", 2),
+        ("2nd", 2),
+        ("третий", 3),
+        ("3й", 3),
+        ("3rd", 3),
+        ("четвертый", 4),
+        ("четвёртый", 4),
+        ("4й", 4),
+        ("4th", 4),
+        ("пятый", 5),
+        ("5й", 5),
+        ("5th", 5),
+        ("шестой", 6),
+        ("6й", 6),
+        ("6th", 6),
+        ("седьмой", 7),
+        ("7й", 7),
+        ("7th", 7),
+        ("восьмой", 8),
+        ("8й", 8),
+        ("8th", 8),
+        ("девятый", 9),
+        ("9й", 9),
+        ("9th", 9),
+        ("десятый", 10),
+        ("10й", 10),
+        ("10th", 10),
+    ];
+    for (idx, &token) in tokens.iter().enumerate() {
+        if token == "сезон" || token == "season" {
+            if let Some(next) = tokens.get(idx + 1) {
+                if let Ok(n) = next.parse::<u32>() {
+                    if let Some(formatted) = format_season_number(n) {
+                        return Some(formatted);
+                    }
+                }
+            }
+            if idx > 0 {
+                let prev = tokens[idx - 1];
+                if let Ok(n) = prev.parse::<u32>() {
+                    if let Some(formatted) = format_season_number(n) {
+                        return Some(formatted);
+                    }
+                }
+                if let Some(&(_, n)) = ordinals.iter().find(|&&(word, _)| word == prev) {
+                    return format_season_number(n);
+                }
+                if idx >= 2 && matches!(prev, "й" | "st" | "nd" | "rd" | "th") {
+                    if let Ok(n) = tokens[idx - 2].parse::<u32>() {
+                        if let Some(formatted) = format_season_number(n) {
+                            return Some(formatted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn season(path: &Path) -> Option<String> {
     let name = path.file_stem()?.to_str()?;
     let bytes = name.as_bytes();
@@ -64,7 +143,7 @@ pub fn season(path: &Path) -> Option<String> {
             }
         }
     }
-    None
+    natural_season(name)
 }
 
 fn subtitle_stem(path: &Path) -> Option<String> {
@@ -192,6 +271,22 @@ mod tests {
         );
         assert_eq!(season(Path::new("Show.S1E2.mkv")).as_deref(), Some("01"));
         assert_eq!(season(Path::new("Show.2x05.mkv")).as_deref(), Some("02"));
+        assert_eq!(
+            season(Path::new("О моём перерождении в меч (второй сезон).mp4")).as_deref(),
+            Some("02")
+        );
+        assert_eq!(
+            season(Path::new("Аниме — 3-й сезон 5 серия.mp4")).as_deref(),
+            Some("03")
+        );
+        assert_eq!(
+            season(Path::new("Title Season 4 Episode 1.mkv")).as_deref(),
+            Some("04")
+        );
+        assert_eq!(
+            season(Path::new("Title — S02E06.mp4")).as_deref(),
+            Some("02")
+        );
         assert_eq!(season(Path::new("Show.S02E03abc.mkv")), None);
         assert_eq!(season(Path::new("DS02E03.png")), None);
         let paths = [

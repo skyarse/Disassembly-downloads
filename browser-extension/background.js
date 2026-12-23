@@ -6,6 +6,7 @@ const pendingWrites = new Map();
 const finishedIds = new Set();
 const pendingPrefix = "pending:";
 const metaPrefix = "meta:";
+const lastErrorKey = "last_error";
 const maxStoredTabs = 100;
 const maxSessionEntries = 100;
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
@@ -19,6 +20,19 @@ const multiPartSuffixes = new Set([
     "github.io", "gitlab.io", "pages.dev", "netlify.app", "vercel.app",
     "amazonaws.com", "cloudfront.net", "googleusercontent.com",
 ]);
+const RU_ORDINALS = {
+    "первый": 1, "1-й": 1, "1й": 1,
+    "второй": 2, "2-й": 2, "2й": 2,
+    "третий": 3, "3-й": 3, "3й": 3,
+    "четвертый": 4, "четвёртый": 4, "4-й": 4, "4й": 4,
+    "пятый": 5, "5-й": 5, "5й": 5,
+    "шестой": 6, "6-й": 6, "6й": 6,
+    "седьмой": 7, "7-й": 7, "7й": 7,
+    "восьмой": 8, "8-й": 8, "8й": 8,
+    "девятый": 9, "9-й": 9, "9й": 9,
+    "десятый": 10, "10-й": 10, "10й": 10,
+};
+const ROMAN = { II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
 const messages = {
     en: {
         title: "Downloads Triage",
@@ -109,6 +123,68 @@ function cleanTabTitle(raw) {
         .replace(/\s*[-|—–]\s*animevost.*$/i, "")
         .replace(/\s+/g, " ")
         .trim();
+}
+
+function extractSeasonFromTitle(raw) {
+    const text = String(raw || "");
+    const lower = text.toLowerCase();
+    const ruWord = lower.match(/(?:^|[^\p{L}\p{N}])(первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}-?й)\s+сезон(?=$|[^\p{L}\p{N}])/u);
+    if (ruWord && RU_ORDINALS[ruWord[1]]) return RU_ORDINALS[ruWord[1]];
+    const ruNum = lower.match(/(?:^|[^\p{L}\p{N}])(\d{1,2})\s+сезон(?=$|[^\p{L}\p{N}])/u)
+        || lower.match(/(?:^|[^\p{L}\p{N}])сезон\s*(\d{1,2})(?=$|[^\p{L}\p{N}])/u);
+    if (ruNum) {
+        const n = parseInt(ruNum[1], 10);
+        if (n >= 1 && n <= 99) return n;
+    }
+    const enSeason = lower.match(/\bseason\s*(\d{1,2})\b/i)
+        || lower.match(/\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i)
+        || lower.match(/(?:^|[^\p{L}\p{N}])(?:tv|тв)[-\s]?(\d{1,2})(?=$|[^\p{L}\p{N}])/u);
+    if (enSeason) {
+        const n = parseInt(enSeason[1], 10);
+        if (n >= 1 && n <= 99) return n;
+    }
+    const roman = text.match(/(?:^|[\s:(])(II|III|IV|V|VI|VII|VIII|IX|X)(?:\s*\)|$)/);
+    if (roman && ROMAN[roman[1]]) return ROMAN[roman[1]];
+    return 0;
+}
+
+function stripSeasonFromTitle(title) {
+    return String(title || "")
+        .replace(/\s*\(\s*(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*\)/giu, "")
+        .replace(/\s*\[\s*(?:тв|tv)[-\s]?\d{1,2}\s*\]/giu, "")
+        .replace(/\s*\(\s*(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*\)/gi, "")
+        .replace(/(?:\s+[-–—:]?)?\s+(?:первый|второй|третий|четв[её]ртый|пятый|шестой|седьмой|восьмой|девятый|десятый|\d{1,2}(?:-?й)?)\s+сезон\s*$/iu, "")
+        .replace(/(?:\s+[-–—:]?)?\s+(?:season\s*\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+season)\s*$/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function parseEpisodeNumber(episodeLabel) {
+    const label = String(episodeLabel || "").trim();
+    if (!label) return null;
+    if (/(?:ova|ова|спешл|special|фильм|movie)/i.test(label)) return null;
+    const match = label.match(/^(\d{1,4})\s*(?:серия|серии|эпизод|episode|ep\.?)$/i)
+        || label.match(/^(?:серия|эпизод|episode|ep\.?)\s*(\d{1,4})$/i);
+    if (!match) return null;
+    const num = parseInt(match[1], 10);
+    return Number.isFinite(num) && num >= 0 && num <= 9999 ? num : null;
+}
+
+function formatSeriesTitle(rawTitle, explicitSeason, episodeLabel) {
+    const title = String(rawTitle || "").trim();
+    if (!title) return "";
+    if (!episodeLabel) return title;
+    const epNum = parseEpisodeNumber(episodeLabel);
+    if (epNum !== null) {
+        const seasonNum = (Number.isInteger(explicitSeason) && explicitSeason > 0)
+            ? explicitSeason
+            : (extractSeasonFromTitle(title) || 1);
+        const base = stripSeasonFromTitle(title) || title;
+        const s = String(seasonNum).padStart(2, "0");
+        const e = String(epNum).padStart(2, "0");
+        return `${base} — S${s}E${e}`;
+    }
+    return `${title} — ${episodeLabel}`;
 }
 
 function siteKey(hostname) {
@@ -337,6 +413,20 @@ function sanitizeEpisodesById(raw) {
     return out;
 }
 
+function sanitizeIdMap(raw) {
+    if (!raw || typeof raw !== "object") return {};
+    const out = {};
+    let count = 0;
+    for (const [key, val] of Object.entries(raw)) {
+        if (count >= 200) break;
+        if (/^\d{5,}$/.test(key) && typeof val === "string" && /^\d{5,}$/.test(val)) {
+            out[key] = val;
+            count++;
+        }
+    }
+    return out;
+}
+
 function extractDownloadVideoId(item) {
     if (typeof item?.referrer === "string") {
         const match = item.referrer.match(/[?&]play=(\d{5,})(?:[&#]|$)/);
@@ -356,29 +446,6 @@ function extractDownloadVideoId(item) {
     return "";
 }
 
-async function storePageMeta(pageUrl, title, episode, episodesById) {
-    const cleanUrl = webAddress(pageUrl, true);
-    if (!cleanUrl) return;
-    const entry = {
-        ts: Date.now(),
-        title: typeof title === "string" ? title.trim().slice(0, 200) : "",
-        episode: typeof episode === "string" ? episode.trim().slice(0, 64) : "",
-        episodesById: sanitizeEpisodesById(episodesById),
-    };
-    if (!entry.title && !entry.episode && !Object.keys(entry.episodesById).length) return;
-    if (memoryPageMeta.size >= maxSessionEntries) {
-        const oldest = memoryPageMeta.keys().next().value;
-        if (oldest !== undefined) memoryPageMeta.delete(oldest);
-    }
-    memoryPageMeta.set(cleanUrl, entry);
-    if (api.storage?.session?.set) {
-        try {
-            await api.storage.session.set({ [metaPrefix + cleanUrl]: entry });
-            await pruneSessionPrefix(metaPrefix);
-        } catch {}
-    }
-}
-
 async function readPageMeta(pageUrl) {
     if (!pageUrl) return null;
     const cached = memoryPageMeta.get(pageUrl);
@@ -393,41 +460,196 @@ async function readPageMeta(pageUrl) {
     return null;
 }
 
+async function saveMetaEntry(cleanUrl, entry) {
+    if (memoryPageMeta.size >= maxSessionEntries) {
+        const oldest = memoryPageMeta.keys().next().value;
+        if (oldest !== undefined) memoryPageMeta.delete(oldest);
+    }
+    memoryPageMeta.set(cleanUrl, entry);
+    if (api.storage?.session?.set) {
+        try {
+            await api.storage.session.set({ [metaPrefix + cleanUrl]: entry });
+            await pruneSessionPrefix(metaPrefix);
+        } catch {}
+    }
+}
+
+async function storePageMeta(pageUrl, title, season, episode, episodesById, downloadIds) {
+    const cleanUrl = webAddress(pageUrl, true);
+    if (!cleanUrl) return;
+    const existing = (await readPageMeta(cleanUrl)) || {};
+    const mergedEpisodes = {
+        ...sanitizeEpisodesById(existing.episodesById),
+        ...sanitizeEpisodesById(episodesById),
+    };
+    const mergedIdToPlay = sanitizeIdMap(existing.idToPlay);
+    const activePlayId = existing.activePlayId || "";
+    if (Array.isArray(downloadIds) && activePlayId) {
+        for (const dlId of downloadIds) {
+            if (typeof dlId === "string" && /^\d{5,}$/.test(dlId)) {
+                mergedIdToPlay[dlId] = activePlayId;
+            }
+        }
+    }
+    const cleanSeason = Number.isInteger(season) && season > 0 && season <= 99
+        ? season
+        : (existing.season || 0);
+    const entry = {
+        ts: Date.now(),
+        title: typeof title === "string" && title.trim()
+            ? title.trim().slice(0, 200)
+            : (existing.title || ""),
+        season: cleanSeason,
+        episode: typeof episode === "string" && episode.trim()
+            ? episode.trim().slice(0, 64)
+            : (existing.episode || ""),
+        episodesById: mergedEpisodes,
+        idToPlay: mergedIdToPlay,
+        activePlayId,
+    };
+    if (!entry.title && !entry.episode && !Object.keys(entry.episodesById).length) return;
+    await saveMetaEntry(cleanUrl, entry);
+}
+
+async function storeFrameMedia(pageUrl, playId, downloadIds) {
+    const cleanUrl = webAddress(pageUrl, true);
+    if (!cleanUrl) return;
+    const existing = (await readPageMeta(cleanUrl)) || {};
+    const validPlay = typeof playId === "string" && /^\d{5,}$/.test(playId)
+        ? playId
+        : (existing.activePlayId || "");
+    const mergedIdToPlay = sanitizeIdMap(existing.idToPlay);
+    if (validPlay && Array.isArray(downloadIds)) {
+        for (const dlId of downloadIds) {
+            if (typeof dlId === "string" && /^\d{5,}$/.test(dlId)) {
+                mergedIdToPlay[dlId] = validPlay;
+            }
+        }
+    }
+    const entry = {
+        ts: Date.now(),
+        title: existing.title || "",
+        season: existing.season || 0,
+        episode: existing.episode || "",
+        episodesById: sanitizeEpisodesById(existing.episodesById),
+        idToPlay: mergedIdToPlay,
+        activePlayId: validPlay,
+    };
+    await saveMetaEntry(cleanUrl, entry);
+}
+
+async function findPageByVideoId(videoId, tabs) {
+    if (!videoId) return "";
+    for (const tab of tabs) {
+        const meta = await readPageMeta(tab.url);
+        if (!meta) continue;
+        if (meta.episodesById?.[videoId] || meta.idToPlay?.[videoId] || meta.activePlayId === videoId) {
+            return tab.url;
+        }
+    }
+    return "";
+}
+
 async function resolveTitle(page, item, tabs) {
     if (!page) return "";
     const meta = await readPageMeta(page);
     const videoId = extractDownloadVideoId(item);
     const isVideo = isVideoFilename(item?.filename);
+    const mappedPlayId = (videoId && meta?.idToPlay?.[videoId]) || "";
     const matchedEpisode =
         (videoId && meta?.episodesById?.[videoId])
+        || (mappedPlayId && meta?.episodesById?.[mappedPlayId])
+        || (isVideo && meta?.activePlayId && meta?.episodesById?.[meta.activePlayId])
         || (isVideo ? meta?.episode || "" : "");
-    if (meta?.title && matchedEpisode) {
-        return `${meta.title} — ${matchedEpisode}`;
+    if (meta?.title) {
+        return formatSeriesTitle(meta.title, meta.season, matchedEpisode);
     }
-    if (meta?.title) return meta.title;
     const matchedTab = tabs.find(tab => tab.url === page && tab.title);
     if (!matchedTab) return "";
     const cleaned = cleanTabTitle(matchedTab.title);
-    if (cleaned && matchedEpisode) {
-        return `${cleaned} — ${matchedEpisode}`;
+    const slash = cleaned.indexOf(" / ");
+    let base = cleaned;
+    let season = extractSeasonFromTitle(cleaned);
+    if (slash > 2) {
+        const left = cleaned.slice(0, slash).trim();
+        const right = cleaned.slice(slash + 3).trim();
+        if (/[А-Яа-яЁё]/.test(left) && !/[А-Яа-яЁё]/.test(right)) {
+            base = left;
+            if (!season) season = extractSeasonFromTitle(right);
+        }
+    }
+    if (base && matchedEpisode) {
+        return formatSeriesTitle(base, season, matchedEpisode);
     }
     return cleaned || matchedTab.title;
 }
 
+let lastBackgroundError = "";
+
 async function status(error = "") {
+    lastBackgroundError = error || "";
+    if (api.storage?.session?.set) {
+        try {
+            if (error) {
+                await api.storage.session.set({ [lastErrorKey]: error });
+            } else if (api.storage?.session?.remove) {
+                await api.storage.session.remove(lastErrorKey);
+            }
+        } catch {}
+    }
+    if (error && api.action?.setBadgeBackgroundColor) {
+        try {
+            await api.action.setBadgeBackgroundColor({ color: "#b6483c" });
+        } catch {}
+    }
     await api.action.setBadgeText({ text: error ? "!" : "" });
     await api.action.setTitle({ title: error || t("title") });
 }
 
 if (api.runtime?.onMessage?.addListener) {
-    api.runtime.onMessage.addListener((message, sender) => {
+    api.runtime.onMessage.addListener((message, sender, sendResponse) => {
+        const respond = promise => {
+            promise.then(
+                result => { try { sendResponse?.(result); } catch {} },
+                () => { try { sendResponse?.({ ok: false }); } catch {} },
+            );
+            return true;
+        };
         if (message?.type === "clear_badge") {
-            return status().then(() => ({ ok: true }));
+            return respond(status().then(() => ({ ok: true })));
         }
-        if (message?.type !== "page_meta" || sender?.tab?.incognito) return;
+        if (message?.type === "get_last_error") {
+            return respond((async () => {
+                let err = lastBackgroundError;
+                if (!err && api.storage?.session?.get) {
+                    try {
+                        const data = await api.storage.session.get(lastErrorKey);
+                        if (typeof data?.[lastErrorKey] === "string") err = data[lastErrorKey];
+                    } catch {}
+                }
+                return { ok: true, error: err };
+            })());
+        }
+        if (sender?.tab?.incognito) return false;
+        if (message?.type === "frame_media") {
+            const pageUrl = sender?.tab?.url || "";
+            return respond(
+                storeFrameMedia(pageUrl, message.playId, message.downloadIds)
+                    .then(() => ({ ok: true }))
+            );
+        }
+        if (message?.type !== "page_meta") return false;
         const pageUrl = message.url || sender?.tab?.url || "";
-        return storePageMeta(pageUrl, message.title, message.episode, message.episodesById)
-            .then(() => ({ ok: true }));
+        return respond(
+            storePageMeta(
+                pageUrl,
+                message.title,
+                message.season,
+                message.episode,
+                message.episodesById,
+                message.downloadIds,
+            ).then(() => ({ ok: true }))
+        );
     });
 }
 
@@ -478,7 +700,12 @@ api.downloads.onChanged.addListener(async delta => {
         const currentTabs = await snapshotTabs();
         const tabs = mergeTabs(savedTabs, currentTabs);
         const file = webAddress(item.url) || webAddress(item.finalUrl);
-        const resolved = resolvePage(item, file, tabs);
+        let resolved = resolvePage(item, file, tabs);
+        if (!resolved || resolved === file) {
+            const videoId = extractDownloadVideoId(item);
+            const metaPage = await findPageByVideoId(videoId, tabs);
+            if (metaPage) resolved = metaPage;
+        }
         const page = resolved === file ? "" : resolved;
         if (page || file) {
             const title = await resolveTitle(page, item, tabs);
@@ -498,7 +725,8 @@ api.downloads.onChanged.addListener(async delta => {
             }
             await status();
         }
-    } catch {
-        await status(t("enableIntegration"));
+    } catch (error) {
+        const detail = error?.message ? `${t("enableIntegration")} (${error.message})` : t("enableIntegration");
+        await status(detail);
     }
 });

@@ -21,3 +21,13 @@ for path in pathlib.Path("/usr/share/doc").glob("*qt6*/copyright"):
     output = destination / "qt" / path.parent.name
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(path, output / "copyright")
+fedora_licenses = pathlib.Path("/usr/share/licenses")
+if fedora_licenses.is_dir():
+    for directory in fedora_licenses.glob("*qt6*"):
+        if not directory.is_dir():
+            continue
+        output = destination / "qt" / directory.name
+        output.mkdir(parents=True, exist_ok=True)
+        for item in directory.iterdir():
+            if item.is_file():
+                shutil.copy2(item, output / item.name)

@@ -10,13 +10,30 @@ body {
     width: 380px;
     max-height: 520px;
     margin: 0;
-    padding: 12px 14px;
+    padding: 0 14px 12px;
     overflow-y: auto;
+}
+
+#topbar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: Canvas;
+    padding: 12px 0 8px;
+    border-bottom: 1px solid color-mix(in srgb, CanvasText 10%, Canvas);
+}
+
+.title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
 }
 
 h1 {
     margin: 0;
     font-size: 15px;
+    min-width: 0;
 }
 
 h2 {
@@ -38,8 +55,32 @@ h2 {
     border-radius: 4px;
 }
 
+#status-bar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+#permission-bar {
+    margin-top: 8px;
+}
+
+#grant-site {
+    width: 100%;
+    font-size: 12px;
+}
+
+#open-app {
+    font-size: 12px;
+    padding: 3px 8px;
+    flex-shrink: 0;
+}
+
 p {
-    margin: 8px 0 0;
+    margin: 0;
+    flex: 1;
 }
 
 ul {

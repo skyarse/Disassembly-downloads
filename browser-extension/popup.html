@@ -7,17 +7,30 @@
     <script src="popup.js" defer></script>
 </head>
 <body>
-    <h1 id="summary" aria-live="polite">Checking downloads…</h1>
-    <input id="filter" type="search" autocomplete="off" hidden>
-    <p id="message" role="status" hidden></p>
-    <section id="page-section" hidden>
-        <h2 id="page-heading"></h2>
-        <ul id="files"></ul>
-    </section>
-    <section id="recent-section" hidden>
-        <h2 id="recent-heading"></h2>
-        <ul id="recent"></ul>
-    </section>
+    <header id="topbar">
+        <div class="title-row">
+            <h1 id="summary" aria-live="polite">Checking downloads…</h1>
+            <button id="open-app" type="button" hidden></button>
+        </div>
+        <input id="filter" type="search" autocomplete="off" hidden>
+        <div id="status-bar" hidden>
+            <p id="message" role="status" hidden></p>
+            <button id="retry" type="button" hidden></button>
+        </div>
+        <div id="permission-bar" hidden>
+            <button id="grant-site" type="button"></button>
+        </div>
+    </header>
+    <main>
+        <section id="page-section" hidden>
+            <h2 id="page-heading"></h2>
+            <ul id="files"></ul>
+        </section>
+        <section id="recent-section" hidden>
+            <h2 id="recent-heading"></h2>
+            <ul id="recent"></ul>
+        </section>
+    </main>
     <div id="footer" hidden>
         <button id="restore-hidden" type="button"></button>
     </div>

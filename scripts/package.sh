@@ -15,9 +15,9 @@ if [[ -n "${DOWNLOADS_TRIAGE_VERSION:-}" ]]; then
     export LDAI_OUTPUT="$OUTPUT"
     export LDAI_UPDATE_INFORMATION='gh-releases-zsync|skyarse|Disassembly-downloads|latest|Downloads-Triage-x86_64.AppImage.zsync'
 fi
-python3 scripts/licenses.py
 project="$PWD"
 rm -rf "$project/AppDir"
+python3 scripts/licenses.py
 (
     # Some appimagetool builds write the zsync file in the working directory.
     cd dist

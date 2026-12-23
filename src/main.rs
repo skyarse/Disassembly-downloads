@@ -3,6 +3,7 @@ mod bridge;
 mod browser_bridge;
 mod core;
 mod i18n;
+mod ipc;
 mod window_link;
 
 use cxx_qt_lib::{QQmlApplicationEngine, QUrl};
@@ -28,12 +29,12 @@ fn main() {
             if let Err(error) = result {
                 let message = error.to_string();
                 eprintln!("{message}");
-                let status = core::host_command("/usr/bin/kdialog")
+                let status = core::host_command("kdialog")
                     .arg("--sorry")
                     .arg(&message)
                     .status();
                 if !status.is_ok_and(|status| status.success()) {
-                    let _ = core::host_command("/usr/bin/notify-send")
+                    let _ = core::host_command("notify-send")
                         .arg(i18n::text(lang, "app.name"))
                         .arg(message)
                         .status();
@@ -52,6 +53,13 @@ fn main() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     let queue_window = raw_args.iter().any(|arg| arg == "--queue-window");
+    let headless_test = raw_args
+        .iter()
+        .any(|arg| arg == "--smoke-test" || arg == "--tray-lifecycle-test");
+    let background_launch = raw_args.iter().any(|arg| arg == "--background");
+    if !queue_window && !headless_test && !background_launch && ipc::try_show_running() {
+        return;
+    }
     let mut app = bridge::ffi::create_application(raw_args, version, &display_name);
     let mut engine = QQmlApplicationEngine::new();
     let Some(engine) = engine.as_mut() else {

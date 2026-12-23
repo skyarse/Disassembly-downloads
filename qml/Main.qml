@@ -33,7 +33,8 @@ ApplicationWindow {
     function unloadClosedWindow() {
         if (!visible && canUnload) Qt.quit()
     }
-    readonly property bool canUnload: !busy && !rootDirty && !ruleDialog.visible && !categoryDialog.visible && !exclusionDialog.visible && !moveConfirm.visible && !trashConfirm.visible && !undoDialog.visible && !aboutDialog.visible && !folders.visible && !importFile.visible && !exportFile.visible && !autoConfirm.visible && !importConfirm.visible && !duplicateDialog.visible && Object.keys(selected).length === 0 && Object.keys(destinations).length === 0
+    readonly property bool anyDialogOpen: ruleDialog.visible || categoryDialog.visible || exclusionDialog.visible || moveConfirm.visible || trashConfirm.visible || deleteConfirm.visible || undoDialog.visible || aboutDialog.visible || folders.visible || importFile.visible || exportFile.visible || autoConfirm.visible || importConfirm.visible || duplicateDialog.visible
+    readonly property bool canUnload: !busy && !rootDirty && !anyDialogOpen && Object.keys(selected).length === 0 && Object.keys(destinations).length === 0
     onCanUnloadChanged: if (!visible && canUnload) Qt.callLater(window.unloadClosedWindow)
     visible: true
     title: tr("app.name")
@@ -60,7 +61,9 @@ ApplicationWindow {
     property var bundleRows: []
     property var duplicatePaths: []
     property var undoRequest: null
+    property var deleteRequest: null
     property var pendingDecision: null
+    property string queueSort: "name"
     property bool rootDirty: false
     property string notice: tr("notice.loading")
     property string themeChoice: "system"
@@ -83,6 +86,18 @@ ApplicationWindow {
     readonly property var sourcePaths: [config.root].concat(additionalSources.map(source => source.path))
     readonly property bool hasError: !!appState.error || !!(appState.source_errors || []).length
     readonly property var queueRows: (queueData || []).filter(row => mode !== "automatic" || !isAutomaticCandidate(row))
+    readonly property var visibleQueueRows: {
+        let query = queueFilter ? queueFilter.text.trim().toLowerCase() : ""
+        let rows = queueRows.filter(row => {
+            if (!query) return true
+            return (String(row.name || "") + " " + String(row.planned_name || "") + " " + String(row.origin_host || "") + " " + String(row.destination || "")).toLowerCase().includes(query)
+        }).slice()
+        if (queueSort === "size") rows.sort((a, b) => (b.size || 0) - (a.size || 0))
+        else if (queueSort === "newest") rows.sort((a, b) => (b.mtime || 0) - (a.mtime || 0))
+        else rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")))
+        return rows
+    }
+    readonly property int readyVisibleCount: visibleQueueRows.filter(row => row.ready).length
     readonly property int waitingCount: mode === "automatic" ? automaticCandidates.length : 0
     readonly property var automaticCandidates: (queueData || []).filter(isAutomaticCandidate)
     readonly property var historyRows: (historyData || []).filter(entry => {
@@ -119,11 +134,41 @@ ApplicationWindow {
     function setMode(value) {
         if (busy && value !== "automatic") {
             let command = {op: "set_mode", mode: value, request_id: ++window.requestSequence}
+            if (pendingOperation === "test") ruleDialog.awaitingTest = false
             pendingRequest = command.request_id
             pendingOperation = command.op
             pendingDecision = null
             backend.request(JSON.stringify(command))
         } else send({op: "set_mode", mode: value})
+    }
+    function openExternalUrl(url) {
+        if (url) backend.request(JSON.stringify({op: "open_external", url: url}))
+    }
+    function openExternalPath(path) {
+        if (path) backend.request(JSON.stringify({op: "open_external", path: path}))
+    }
+    function revealFile(path) {
+        if (path) backend.request(JSON.stringify({op: "reveal_file", path: path}))
+    }
+    function dismissError() {
+        appState = Object.assign({}, appState, {error: "", source_errors: []})
+        notice = appState.first_run ? tr("notice.first_run") : tr("notice.saved_locally")
+    }
+    function selectAllReady() {
+        let ready = visibleQueueRows.filter(row => row.ready)
+        if (!ready.length) return
+        let allSelected = ready.every(row => !!selected[row.id])
+        if (allSelected) {
+            selected = ({})
+            return
+        }
+        let next = ({})
+        ready.forEach(row => { next[row.id] = true })
+        selected = next
+    }
+    function confirmDelete(label, actionFn) {
+        deleteRequest = {label: label, run: actionFn}
+        deleteConfirm.open()
     }
     function requestAutomatic() {
         if (mode === "paused") setMode("automatic")
@@ -206,7 +251,7 @@ ApplicationWindow {
     }
     function editRule(index, row) {
         ruleDialog.ruleIndex = index
-        ruleDialog.tested = false
+        ruleDialog.tested = index >= 0 && !!row
         ruleDialog.awaitingTest = false
         ruleDialog.matchesText = ""
         ruleName.text = row ? row.name : ""
@@ -229,14 +274,25 @@ ApplicationWindow {
     function conditionFromEditor() {
         return {extensions: extensions.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length), pattern: pattern.text, domain: ruleDomain.text.trim().toLowerCase()}
     }
+    function fileExtensionForRule(name) {
+        let text = String(name || "")
+        let lower = text.toLowerCase()
+        for (let compound of ["tar.gz", "tar.xz", "tar.zst", "tar.bz2", "tar.lz", "tar.lz4", "tar.br"]) {
+            if (lower.endsWith("." + compound) && text.length > compound.length + 1) return compound
+        }
+        let dot = text.lastIndexOf(".")
+        if (dot > 0 && dot < text.length - 1) return text.slice(dot + 1).toLowerCase()
+        return ""
+    }
     function ruleFromDecision(row) {
         let folder = target(row)
         let source = row.source || config.root
         let relative = relativeFolder(source, folder)
-        let category = config.categories.find(c => (row.categoryId && c.id === row.categoryId) || c.folder === folder || c.folder === relative)
+        let explicitCatId = (destinations[row.id] === undefined && row.category_id) ? row.category_id : row.categoryId
+        let category = config.categories.find(c => (explicitCatId && c.id === explicitCatId) || c.folder === folder || c.folder === relative)
         if (!category) {
             let categoryId = "category-" + Date.now()
-            pendingDecision = {name: row.name, destination: relative, source: source, categoryId: categoryId}
+            pendingDecision = {name: row.name, destination: relative, source: source, origin_host: row.origin_host || "", categoryId: categoryId}
             categoryDialog.categoryIndex = -1
             categoryDialog.categoryId = categoryId
             categoryName.text = relative.split("/").filter(x => x.length).pop() || ""
@@ -245,8 +301,17 @@ ApplicationWindow {
             return
         }
         editRule(-1, null)
-        ruleName.text = row.name
-        pattern.text = row.name.replace(/([*?[\]{}\\])/g, "\\$1")
+        let ext = fileExtensionForRule(row.name)
+        let host = String(row.origin_host || "").trim().toLowerCase()
+        if (ext || host) {
+            extensions.text = ext
+            ruleDomain.text = host
+            pattern.text = ""
+            ruleName.text = host && ext ? (host + " · ." + ext) : (ext ? (category.name + " · ." + ext) : host)
+        } else {
+            ruleName.text = row.name
+            pattern.text = row.name.replace(/([*?[\]{}\\])/g, "\\$1")
+        }
         ruleCategory.currentIndex = config.categories.findIndex(c => c.id === category.id)
         ruleDialog.selectedCategoryId = category.id
         if (additionalSources.length) ruleScope.currentIndex = ruleDialog.scopePaths.indexOf(source)
@@ -618,6 +683,41 @@ ApplicationWindow {
             }
         }
     }
+    Shortcut { sequence: "F5"; onActivated: if (!busy && !anyDialogOpen) send({op: "scan"}) }
+    Shortcut { sequence: StandardKey.Refresh; onActivated: if (!busy && !anyDialogOpen) send({op: "scan"}) }
+    Shortcut { sequence: "Ctrl+1"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 0 }
+    Shortcut { sequence: "Ctrl+2"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 1 }
+    Shortcut { sequence: "Ctrl+3"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 2 }
+    Shortcut { sequence: "Ctrl+4"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 3 }
+    Shortcut { sequence: "Ctrl+5"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 4 }
+    Shortcut { sequence: StandardKey.Find; onActivated: { if (anyDialogOpen) return; if (tabs.currentIndex === 0 && queueFilter.visible) queueFilter.forceActiveFocus(); else if (tabs.currentIndex === 3) historyFilter.forceActiveFocus() } }
+    Shortcut { sequence: "Ctrl+A"; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen) selectAllReady() }
+    Shortcut { sequence: "Escape"; onActivated: if (!anyDialogOpen && Object.keys(selected).length > 0) selected = ({}) }
+    Shortcut { sequence: StandardKey.Delete; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen && Object.keys(selected).length > 0) requestTrash(visibleQueueRows.filter(row => selected[row.id])) }
+    Sheet {
+        id: deleteConfirm
+        title: tr("dialog.delete_confirm.title")
+        onClosed: deleteRequest = null
+        ColumnLayout {
+            width: parent.width
+            spacing: 16
+            Copy { text: deleteRequest ? tr("dialog.delete_confirm.body", {name: deleteRequest.label}) : ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                ActionButton { text: tr("app.cancel"); onClicked: deleteConfirm.close() }
+                ActionButton {
+                    text: tr("app.delete")
+                    destructive: true
+                    enabled: !busy && !!deleteRequest
+                    onClicked: {
+                        let fn = deleteRequest.run
+                        deleteConfirm.close()
+                        fn()
+                    }
+                }
+            }
+        }
+    }
     Sheet {
         id: duplicateDialog
         title: tr("dialog.duplicates.title")
@@ -631,7 +731,7 @@ ApplicationWindow {
                     required property string modelData
                     Layout.fillWidth: true
                     Copy { text: modelData; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                    ActionButton { text: tr("dialog.duplicates.open_folder"); onClicked: Qt.openUrlExternally(folderUrl(modelData.slice(0, modelData.lastIndexOf("/")) || "/")) }
+                    ActionButton { text: tr("dialog.duplicates.open_folder"); onClicked: revealFile(modelData) }
                 }
             }
             ActionButton { text: tr("app.close"); Layout.alignment: Qt.AlignRight; onClicked: duplicateDialog.close() }
@@ -678,15 +778,16 @@ ApplicationWindow {
             width: parent.width
             spacing: 12
             Copy { text: tr("category_dialog.name") }
-            Input { id: categoryName; Layout.fillWidth: true; placeholderText: tr("category_dialog.name_placeholder") }
+            Input { id: categoryName; Layout.fillWidth: true; placeholderText: tr("category_dialog.name_placeholder"); onAccepted: if (categorySaveButton.enabled) categorySaveButton.clicked() }
             Copy { text: tr("category_dialog.folder") }
-            RowLayout { Layout.fillWidth: true; Input { id: categoryFolder; Layout.fillWidth: true; Layout.minimumWidth: 180; placeholderText: tr("category_dialog.folder_placeholder") } ActionButton { text: tr("app.choose"); onClicked: chooseFolder("category", "") } }
+            RowLayout { Layout.fillWidth: true; Input { id: categoryFolder; Layout.fillWidth: true; Layout.minimumWidth: 180; placeholderText: tr("category_dialog.folder_placeholder"); onAccepted: if (categorySaveButton.enabled) categorySaveButton.clicked() } ActionButton { text: tr("app.choose"); onClicked: chooseFolder("category", "") } }
             Small { text: tr("category_dialog.folder_hint"); Layout.fillWidth: true }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
                 Layout.topMargin: 10
                 ActionButton { text: tr("app.cancel"); onClicked: { pendingDecision = null; categoryDialog.close() } }
                 ActionButton {
+                    id: categorySaveButton
                     text: tr("category_dialog.save"); primary: true; enabled: !busy && categoryName.text.trim().length > 0 && categoryFolder.text.trim().length > 0
                     onClicked: {
                         let value = copy(config), item = {id: categoryDialog.categoryId, name: categoryName.text.trim(), folder: categoryFolder.text.trim()}
@@ -778,19 +879,39 @@ ApplicationWindow {
     }
     Sheet {
         id: exclusionDialog
-        title: tr("dialog.exclusion.title")
+        property int exclusionIndex: -1
+        title: exclusionIndex < 0 ? tr("dialog.exclusion.title") : tr("dialog.exclusion.title_edit")
         ColumnLayout {
             width: parent.width
             spacing: 12
             Small { text: tr("dialog.exclusion.hint"); Layout.fillWidth: true }
             Copy { text: tr("rule_dialog.extensions") }
-            Input { id: exclusionExt; Layout.fillWidth: true; placeholderText: "bak, log" }
+            Input { id: exclusionExt; Layout.fillWidth: true; placeholderText: "bak, log"; onAccepted: if (exclusionSaveButton.enabled) exclusionSaveButton.clicked() }
             Copy { text: tr("rule_dialog.pattern") }
-            Input { id: exclusionPattern; Layout.fillWidth: true; placeholderText: "keep-*" }
+            Input { id: exclusionPattern; Layout.fillWidth: true; placeholderText: "keep-*"; onAccepted: if (exclusionSaveButton.enabled) exclusionSaveButton.clicked() }
+            Copy { text: tr("rule_dialog.domain") }
+            Input { id: exclusionDomain; Layout.fillWidth: true; placeholderText: tr("rule_dialog.domain_placeholder"); onAccepted: if (exclusionSaveButton.enabled) exclusionSaveButton.clicked() }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
                 ActionButton { text: tr("app.cancel"); onClicked: exclusionDialog.close() }
-                ActionButton { text: tr("dialog.exclusion.add"); primary: true; enabled: !busy && (exclusionExt.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "")).filter(x => x.length).length > 0 || exclusionPattern.text.trim().length > 0); onClicked: { let value = copy(config); value.exclusions.push({extensions: exclusionExt.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length), pattern: exclusionPattern.text}); exclusionDialog.close(); saveConfig(value) } }
+                ActionButton {
+                    id: exclusionSaveButton
+                    text: exclusionDialog.exclusionIndex < 0 ? tr("dialog.exclusion.add") : tr("app.save")
+                    primary: true
+                    enabled: !busy && (exclusionExt.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "")).filter(x => x.length).length > 0 || exclusionPattern.text.trim().length > 0 || exclusionDomain.text.trim().length > 0)
+                    onClicked: {
+                        let value = copy(config)
+                        let item = {
+                            extensions: exclusionExt.text.split(/[,;\s]+/).map(x => x.replace(/^\./, "").toLowerCase()).filter(x => x.length),
+                            pattern: exclusionPattern.text,
+                            domain: exclusionDomain.text.trim().toLowerCase()
+                        }
+                        if (exclusionDialog.exclusionIndex < 0) value.exclusions.push(item)
+                        else value.exclusions[exclusionDialog.exclusionIndex] = item
+                        exclusionDialog.close()
+                        saveConfig(value)
+                    }
+                }
             }
         }
     }
@@ -802,7 +923,7 @@ ApplicationWindow {
             spacing: 16
             Copy { text: tr("app.name") + " · " + Qt.application.version; font.bold: true }
             Small { text: tr("app.about_body"); Layout.fillWidth: true }
-            RowLayout { Layout.fillWidth: true; ActionButton { text: tr("app.source_code"); onClicked: Qt.openUrlExternally("https://github.com/skyarse/Disassembly-downloads") } Item { Layout.fillWidth: true } ActionButton { text: tr("app.close"); onClicked: aboutDialog.close() } }
+            RowLayout { Layout.fillWidth: true; ActionButton { text: tr("app.source_code"); onClicked: openExternalUrl("https://github.com/skyarse/Disassembly-downloads") } Item { Layout.fillWidth: true } ActionButton { text: tr("app.close"); onClicked: aboutDialog.close() } }
         }
     }
 
@@ -858,11 +979,14 @@ ApplicationWindow {
                     Copy { text: basename(config.root); font.pixelSize: 13; elide: Text.ElideMiddle; Layout.fillWidth: true }
                     Small { text: tr("app.local_note"); font.pixelSize: 11; Layout.fillWidth: true; Layout.topMargin: 8 }
                     Button {
+                        id: aboutButton
                         text: tr("app.about")
                         Layout.fillWidth: true
-                        implicitHeight: 32
-                        contentItem: Small { text: parent.text; verticalAlignment: Text.AlignVCenter }
-                        background: Item {}
+                        implicitHeight: 34
+                        leftPadding: 8
+                        rightPadding: 8
+                        contentItem: Small { text: aboutButton.text; verticalAlignment: Text.AlignVCenter }
+                        background: Rectangle { radius: 8; color: aboutButton.hovered ? window.canvasColor : "transparent"; border.color: aboutButton.activeFocus ? window.accent : "transparent"; border.width: aboutButton.activeFocus ? 2 : 1 }
                         onClicked: aboutDialog.open()
                     }
                 }
@@ -902,7 +1026,16 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 8
                             ActionButton { text: tr("queue.refresh"); enabled: !busy; onClicked: send({op: "scan"}) }
-                            ActionButton { text: tr("queue.show_deferred"); enabled: !busy; onClicked: send({op: "show_deferred"}) }
+                            ActionButton {
+                                text: Object.keys(selected).length > 0 ? tr("queue.clear_selection") : tr("queue.select_all")
+                                enabled: !busy && (Object.keys(selected).length > 0 || readyVisibleCount > 0)
+                                onClicked: selectAllReady()
+                            }
+                            ActionButton {
+                                text: (appState.deferred_count || 0) > 0 ? tr("queue.show_deferred_count", {count: appState.deferred_count}) : tr("queue.show_deferred")
+                                enabled: !busy && (appState.deferred_count || 0) > 0
+                                onClicked: send({op: "show_deferred"})
+                            }
                             ActionButton { text: tr("queue.trash_selected", {count: Object.keys(selected).length}); destructive: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: requestTrash(queueRows.filter(row => selected[row.id])) }
                             ActionButton { text: tr("queue.move_selected", {count: Object.keys(selected).length}); primary: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: confirmMove(queueRows.filter(row => selected[row.id])) }
                         }
@@ -921,6 +1054,18 @@ ApplicationWindow {
                                 }
                             }
                         }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            visible: queueRows.length > 0 || queueFilter.text.length > 0
+                            Input { id: queueFilter; Layout.fillWidth: true; placeholderText: tr("queue.search"); Accessible.name: tr("queue.search") }
+                            Select {
+                                Layout.preferredWidth: 185
+                                model: [tr("queue.sort_name"), tr("queue.sort_newest"), tr("queue.sort_size")]
+                                currentIndex: ["name", "newest", "size"].indexOf(queueSort)
+                                onActivated: queueSort = ["name", "newest", "size"][currentIndex]
+                            }
+                        }
                         Tag { visible: waitingCount > 0; text: tr("queue.auto_waiting", {count: waitingCount}); fill: window.accentWash; textColor: window.ink }
                         ListView {
                             id: queueList
@@ -929,7 +1074,7 @@ ApplicationWindow {
                             Layout.fillHeight: true
                             clip: true
                             spacing: 14
-                            model: queueRows
+                            model: visibleQueueRows
                             ScrollBar.vertical: ScrollBar {}
                             delegate: Card {
                                 required property var modelData
@@ -948,6 +1093,7 @@ ApplicationWindow {
                                         Layout.minimumWidth: 0
                                         spacing: 5
                                         Copy { text: modelData.name; font.bold: true; Layout.fillWidth: true; elide: Text.ElideMiddle }
+                                        Small { text: "→ " + modelData.planned_name; visible: !!(modelData.planned_name || "").length && modelData.planned_name !== modelData.name; color: window.success; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
                                         Small { text: modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap }
                                         Small { text: tr("queue.origin", {host: modelData.origin_host}); visible: !!(modelData.origin_host || "").length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: (modelData.companions || []).join(", "); visible: !!(modelData.companions || []).length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
@@ -963,7 +1109,15 @@ ApplicationWindow {
                                         Layout.minimumWidth: 150
                                         model: config.categories
                                         textRole: "name"
-                                        currentIndex: config.categories.findIndex(category => category.folder === target(modelData))
+                                        currentIndex: {
+                                            let dest = target(modelData)
+                                            let exact = config.categories.findIndex(category => category.folder === dest)
+                                            if (exact >= 0) return exact
+                                            if (destinations[modelData.id] === undefined && modelData.category_id) {
+                                                return config.categories.findIndex(category => category.id === modelData.category_id)
+                                            }
+                                            return -1
+                                        }
                                         displayText: currentIndex >= 0 ? config.categories[currentIndex].name : tr("queue.choose_category")
                                         enabled: !busy
                                         onActivated: { let value = copy(destinations); value[modelData.id] = config.categories[currentIndex].folder; destinations = value }
@@ -974,8 +1128,10 @@ ApplicationWindow {
                                 Flow {
                                     Layout.fillWidth: true
                                     spacing: 8
+                                    ActionButton { text: tr("queue.reveal"); onClicked: revealFile(modelData.path) }
+                                    ActionButton { text: tr("queue.open_file"); visible: !modelData.directory; onClicked: openExternalPath(modelData.path) }
                                     ActionButton { text: tr("queue.create_rule"); enabled: !busy && !modelData.directory && !!target(modelData); onClicked: ruleFromDecision(modelData) }
-                                    ActionButton { text: tr("queue.open_origin"); visible: !!(modelData.origin_page || modelData.origin_file); onClicked: Qt.openUrlExternally(modelData.origin_page || modelData.origin_file) }
+                                    ActionButton { text: tr("queue.open_origin"); visible: !!(modelData.origin_page || modelData.origin_file); onClicked: openExternalUrl(modelData.origin_page || modelData.origin_file) }
                                     ActionButton { text: tr("queue.duplicates"); enabled: !busy && modelData.ready && !modelData.directory; onClicked: chooseFolder("duplicates", modelData.id, modelData.source) }
                                     ActionButton { text: tr("queue.trash"); destructive: true; enabled: !busy && modelData.ready; onClicked: requestTrash([modelData]) }
                                     ActionButton { text: tr("queue.defer"); enabled: !busy; onClicked: send({op: "defer", id: modelData.id}) }
@@ -988,8 +1144,8 @@ ApplicationWindow {
                                 spacing: 14
                                 visible: queueList.count === 0
                                 Rectangle { Layout.alignment: Qt.AlignHCenter; width: 72; height: 72; radius: 22; color: window.accentWash; LineIcon { anchors.centerIn: parent; width: 32; height: 32; symbol: "queue"; ink: window.dark ? window.accent : "#b47b1e" } }
-                                Heading { text: mode === "automatic" ? tr("queue.empty.auto_title") : tr("queue.empty.manual_title"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
-                                Small { text: mode === "automatic" ? tr("queue.empty.auto_hint") : tr("queue.empty.manual_hint"); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+                                Heading { text: queueRows.length > 0 ? tr("queue.no_matches_title") : (mode === "automatic" ? tr("queue.empty.auto_title") : tr("queue.empty.manual_title")); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+                                Small { text: queueRows.length > 0 ? tr("queue.no_matches_hint") : (mode === "automatic" ? tr("queue.empty.auto_hint") : tr("queue.empty.manual_hint")); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
                             }
                         }
                     }
@@ -1038,7 +1194,7 @@ ApplicationWindow {
                                     ActionButton { text: "↑"; compact: true; enabled: !busy && index > 0; Accessible.name: tr("rules.move_up"); onClicked: { let value = copy(config), rule = value.rules.splice(index, 1)[0]; value.rules.splice(index - 1, 0, rule); saveConfig(value) } }
                                     ActionButton { text: "↓"; compact: true; enabled: !busy && index + 1 < config.rules.length; Accessible.name: tr("rules.move_down"); onClicked: { let value = copy(config), rule = value.rules.splice(index, 1)[0]; value.rules.splice(index + 1, 0, rule); saveConfig(value) } }
                                     ActionButton { text: tr("app.edit"); enabled: !busy; onClicked: editRule(index, modelData) }
-                                    ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy; onClicked: { let value = copy(config); value.rules.splice(index, 1); saveConfig(value) } }
+                                    ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy; onClicked: confirmDelete(modelData.name, function() { let value = copy(config); value.rules.splice(index, 1); saveConfig(value) }) }
                                 }
                             }
                             Small { anchors.centerIn: parent; width: parent.width - 48; horizontalAlignment: Text.AlignHCenter; visible: rulesList.count === 0; text: tr("rules.empty") }
@@ -1066,7 +1222,7 @@ ApplicationWindow {
                                     Rectangle { Layout.preferredWidth: 44; Layout.preferredHeight: 44; radius: 11; color: window.accentWash; LineIcon { anchors.centerIn: parent; symbol: "folder"; ink: window.dark ? window.accent : "#aa7215" } }
                                     ColumnLayout { Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 5; Heading { text: modelData.name; Layout.fillWidth: true; elide: Text.ElideRight } Small { text: modelData.folder; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 } }
                                     ActionButton { text: tr("app.edit"); enabled: !busy; onClicked: { categoryDialog.categoryIndex = index; categoryDialog.categoryId = modelData.id; categoryName.text = modelData.name; categoryFolder.text = modelData.folder; categoryDialog.open() } }
-                                    ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy && !config.rules.some(rule => rule.category_id === modelData.id); onClicked: { let value = copy(config); value.categories.splice(index, 1); saveConfig(value) } }
+                                    ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy && !config.rules.some(rule => rule.category_id === modelData.id); onClicked: confirmDelete(modelData.name, function() { let value = copy(config); value.categories.splice(index, 1); saveConfig(value) }) }
                                 }
                             }
                         }
@@ -1102,13 +1258,21 @@ ApplicationWindow {
                                         Small { text: formatTimestamp(modelData.created); Layout.fillWidth: true }
                                         Small { text: modelData.message; visible: !!modelData.message; color: modelData.state === "error" || modelData.state === "needs_review" ? window.danger : window.muted; Layout.fillWidth: true }
                                     }
-                                    ActionButton {
-                                        text: modelData.group_size > 1 ? tr("history.undo_bundle") : tr("history.undo")
-                                        enabled: !busy && modelData.state === "moved"
-                                        onClicked: {
-                                            let command = {op: "undo", id: modelData.id}
-                                            if (modelData.group_size > 1) { undoRequest = command; undoDialog.undoCount = modelData.group_size; undoDialog.open() }
-                                            else send(command)
+                                    RowLayout {
+                                        spacing: 8
+                                        ActionButton {
+                                            text: tr("queue.reveal")
+                                            visible: modelData.state === "moved" || modelData.state === "undone"
+                                            onClicked: revealFile(modelData.state === "moved" ? modelData.destination : modelData.source)
+                                        }
+                                        ActionButton {
+                                            text: modelData.group_size > 1 ? tr("history.undo_bundle") : tr("history.undo")
+                                            enabled: !busy && modelData.state === "moved"
+                                            onClicked: {
+                                                let command = {op: "undo", id: modelData.id}
+                                                if (modelData.group_size > 1) { undoRequest = command; undoDialog.undoCount = modelData.group_size; undoDialog.open() }
+                                                else send(command)
+                                            }
                                         }
                                     }
                                 }
@@ -1119,7 +1283,15 @@ ApplicationWindow {
                                     ActionButton { text: tr("history.undo_batch"); enabled: !busy; onClicked: { undoRequest = {op: "undo_batch", id: modelData.batch}; undoDialog.undoCount = historyData.filter(entry => entry.batch === modelData.batch && entry.state === "moved").length; undoDialog.open() } }
                                 }
                             }
-                            ColumnLayout { anchors.centerIn: parent; width: Math.min(parent.width - 48, 420); spacing: 12; visible: historyList.count === 0; LineIcon { Layout.alignment: Qt.AlignHCenter; width: 38; height: 38; symbol: "history" } Heading { text: tr("history.empty_title"); horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true; wrapMode: Text.Wrap } Small { text: tr("history.empty_hint"); horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true } }
+                            ColumnLayout {
+                                anchors.centerIn: parent
+                                width: Math.min(parent.width - 48, 420)
+                                spacing: 12
+                                visible: historyList.count === 0
+                                LineIcon { Layout.alignment: Qt.AlignHCenter; width: 38; height: 38; symbol: "history" }
+                                Heading { text: historyData.length > 0 ? tr("history.no_matches_title") : tr("history.empty_title"); horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true; wrapMode: Text.Wrap }
+                                Small { text: historyData.length > 0 ? tr("history.no_matches_hint") : tr("history.empty_hint"); horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true }
+                            }
                         }
                     }
                     ScrollView {
@@ -1138,10 +1310,11 @@ ApplicationWindow {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 10
-                                    Input { id: rootField; objectName: "rootField"; enabled: !busy; Layout.fillWidth: true; Layout.minimumWidth: 160; placeholderText: tr("settings.folder_placeholder"); onTextEdited: rootDirty = true; Accessible.name: tr("settings.folder_title") }
+                                    Input { id: rootField; objectName: "rootField"; enabled: !busy; Layout.fillWidth: true; Layout.minimumWidth: 160; placeholderText: tr("settings.folder_placeholder"); onTextEdited: rootDirty = true; onAccepted: if (saveRootButton.enabled) saveRootButton.clicked(); Accessible.name: tr("settings.folder_title") }
                                     ActionButton { id: chooseRootButton; objectName: "chooseRootButton"; text: tr("app.choose"); enabled: !busy; onClicked: chooseFolder("root", "") }
-                                    ActionButton { id: saveRootButton; objectName: "saveRootButton"; text: tr("app.save"); primary: true; enabled: !busy && rootField.text.length > 0; onClicked: { let value = copy(config); value.root = rootField.text; saveConfig(value) } }
+                                    ActionButton { id: saveRootButton; objectName: "saveRootButton"; text: tr("app.save"); primary: true; enabled: !busy && rootField.text.trim().length > 0; onClicked: { let value = copy(config); value.root = rootField.text.trim(); saveConfig(value) } }
                                 }
+                                Small { visible: rootDirty; text: tr("settings.unsaved_folder"); color: window.accent; Layout.fillWidth: true }
                                 RowLayout {
                                     Layout.fillWidth: true
                                     Check { text: tr("settings.auto_sort"); enabled: !busy && !appState.first_run; checked: config.root_automatic; onToggled: updateSource(-1, "root_automatic", checked) }
@@ -1175,11 +1348,11 @@ ApplicationWindow {
                                             ActionButton {
                                                 text: tr("app.remove")
                                                 enabled: !busy
-                                                onClicked: {
+                                                onClicked: confirmDelete(modelData.path, function() {
                                                     let value = copy(config)
                                                     value.sources.splice(index, 1)
                                                     saveConfig(value)
-                                                }
+                                                })
                                             }
                                         }
                                     }
@@ -1221,15 +1394,29 @@ ApplicationWindow {
                                     }
                                 }
                                 Small { text: tr("settings.origins_rename_hint"); Layout.fillWidth: true }
-                                ActionButton {
-                                    text: tr("settings.origins_repair")
-                                    enabled: !busy && !!appState.download_origins
-                                    onClicked: send({op: "set_download_origins", enabled: true})
+                                Small {
+                                    visible: !!appState.download_origins && !!appState.bridge_health
+                                    text: {
+                                        let h = appState.bridge_health || ({})
+                                        let list = (h.browsers || []).join(", ")
+                                        return tr("settings.origins_health", {browsers: list || "—", count: h.recorded || 0})
+                                    }
+                                    color: window.success
+                                    Layout.fillWidth: true
                                 }
-                                ActionButton {
-                                    text: tr("settings.origins_folder")
-                                    enabled: !!appState.download_origins && !!appState.browser_extensions
-                                    onClicked: Qt.openUrlExternally(folderUrl(appState.browser_extensions))
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    ActionButton {
+                                        text: tr("settings.origins_repair")
+                                        enabled: !busy && !!appState.download_origins
+                                        onClicked: send({op: "set_download_origins", enabled: true})
+                                    }
+                                    ActionButton {
+                                        text: tr("settings.origins_folder")
+                                        enabled: !!appState.download_origins && !!appState.browser_extensions
+                                        onClicked: openExternalPath(appState.browser_extensions)
+                                    }
                                 }
                             }
                             Card {
@@ -1252,10 +1439,17 @@ ApplicationWindow {
                             }
                             Card {
                                 Layout.fillWidth: true
-                                RowLayout { Layout.fillWidth: true; ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: tr("settings.exclusions_title") } Small { text: tr("settings.exclusions_hint"); Layout.fillWidth: true } } ActionButton { text: tr("settings.exclusions_add"); enabled: !busy; onClicked: { exclusionExt.text = ""; exclusionPattern.text = ""; exclusionDialog.open() } } }
+                                RowLayout { Layout.fillWidth: true; ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: tr("settings.exclusions_title") } Small { text: tr("settings.exclusions_hint"); Layout.fillWidth: true } } ActionButton { text: tr("settings.exclusions_add"); enabled: !busy; onClicked: { exclusionDialog.exclusionIndex = -1; exclusionExt.text = ""; exclusionPattern.text = ""; exclusionDomain.text = ""; exclusionDialog.open() } } }
                                 Repeater {
                                     model: config.exclusions
-                                    RowLayout { required property var modelData; required property int index; Layout.fillWidth: true; Small { text: (modelData.pattern || tr("rules.any_name")) + " · " + (modelData.extensions.join(", ") || tr("settings.exclusions_any_ext")); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 } ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy; onClicked: { let value = copy(config); value.exclusions.splice(index, 1); saveConfig(value) } } }
+                                    RowLayout {
+                                        required property var modelData
+                                        required property int index
+                                        Layout.fillWidth: true
+                                        Small { text: (modelData.pattern || tr("rules.any_name")) + " · " + (modelData.extensions.join(", ") || tr("settings.exclusions_any_ext")) + (modelData.domain ? " · " + modelData.domain : ""); Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
+                                        ActionButton { text: tr("app.edit"); enabled: !busy; onClicked: { exclusionDialog.exclusionIndex = index; exclusionExt.text = (modelData.extensions || []).join(", "); exclusionPattern.text = modelData.pattern || ""; exclusionDomain.text = modelData.domain || ""; exclusionDialog.open() } }
+                                        ActionButton { text: tr("app.delete"); destructive: true; enabled: !busy; onClicked: confirmDelete(modelData.pattern || modelData.extensions.join(", ") || modelData.domain, function() { let value = copy(config); value.exclusions.splice(index, 1); saveConfig(value) }) }
+                                    }
                                 }
                                 Small { text: config.exclusions.length === 0 ? tr("settings.exclusions_empty") : tr("settings.exclusions_temp_hint"); Layout.fillWidth: true }
                             }
@@ -1284,6 +1478,7 @@ ApplicationWindow {
                         spacing: 10
                         Rectangle { width: 6; height: 6; radius: 3; color: hasError ? window.danger : window.success }
                         Small { text: notice; color: hasError ? window.danger : window.muted; Layout.fillWidth: true; maximumLineCount: 3; elide: Text.ElideRight }
+                        ActionButton { visible: hasError; text: "×"; compact: true; Accessible.name: tr("app.close"); onClicked: dismissError() }
                     }
                 }
             }

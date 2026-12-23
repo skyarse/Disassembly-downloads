@@ -122,10 +122,12 @@ fn copy_regular(source: &Path, mut target: File) -> Result<String> {
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
+        let count = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         digest.update(&buffer[..count]);
         target.write_all(&buffer[..count])?;
     }

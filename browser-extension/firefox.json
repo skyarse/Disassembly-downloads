@@ -22,6 +22,7 @@
         "https://*.vost.pw/*"
       ],
       "js": ["animevost.js"],
+      "all_frames": true,
       "run_at": "document_idle"
     }
   ],
@@ -38,7 +39,7 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "download-origins@downloads-triage.skyarse.net",
-      "strict_min_version": "140.0",
+      "strict_min_version": "128.0",
       "data_collection_permissions": {"required": ["browsingActivity", "websiteActivity"]}
     }
   }
