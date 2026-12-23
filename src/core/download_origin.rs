@@ -141,8 +141,23 @@ fn database_in(directory: &Path) -> Result<Connection> {
         .open(&path)?;
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(2))?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-    create_tables(&db)?;
+    let is_wal = db
+        .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+        .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
+    if !is_wal {
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+    }
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    let schema_ready = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_hidden')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if !schema_ready {
+        create_tables(&db)?;
+    }
     Ok(db)
 }
 

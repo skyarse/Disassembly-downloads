@@ -18,6 +18,7 @@ const footer = document.getElementById("footer");
 const restoreButton = document.getElementById("restore-hidden");
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
 const animevostHostRe = /(?:^|\.)(?:animevost\.org|vost\.pw)$/i;
+const cacheKey = "popup_cache_v1";
 const messages = {
     en: {
         title: "Downloads Triage",
@@ -144,6 +145,13 @@ async function request(input) {
 
 function describeError(error, title) {
     const detail = error?.message;
+    if (title) {
+        state.connected = false;
+        state.pageFiles = [];
+        state.recentFiles = [];
+        state.hiddenCount = 0;
+        renderState();
+    }
     if (error instanceof ConnectionError) {
         const hint = t("repairHint");
         if (title) summary.textContent = t("connectTitle");
@@ -152,6 +160,31 @@ function describeError(error, title) {
         if (title) summary.textContent = t("listTitle");
         showMessage(detail || t("requestFailed"), title);
     }
+}
+
+async function readPopupCache() {
+    if (!api.storage?.session?.get) return null;
+    try {
+        const data = await api.storage.session.get(cacheKey);
+        const entry = data?.[cacheKey];
+        return entry && typeof entry === "object" ? entry : null;
+    } catch {
+        return null;
+    }
+}
+
+function writePopupCache() {
+    if (!api.storage?.session?.set) return;
+    try {
+        Promise.resolve(api.storage.session.set({
+            [cacheKey]: {
+                page: state.page,
+                pageFiles: state.pageFiles,
+                recentFiles: state.recentFiles,
+                hiddenCount: state.hiddenCount,
+            },
+        })).catch(() => {});
+    } catch {}
 }
 
 function clearList(container) {
@@ -174,6 +207,7 @@ function removeFileById(id) {
     state.pageFiles = state.pageFiles.filter(item => item.id !== id);
     state.recentFiles = state.recentFiles.filter(item => item.id !== id);
     renderState();
+    writePopupCache();
 }
 
 function createRow(file, showSourceButton) {
@@ -348,10 +382,38 @@ async function checkSitePermission(page) {
     } catch {}
 }
 
+function applyResult(page, result) {
+    state.connected = true;
+    state.page = page;
+    state.pageFiles = (result.files || []).filter(file => file.available !== false);
+    state.recentFiles = (result.recent || []).filter(file => file.available !== false);
+    state.hiddenCount = Number.isInteger(result.hidden_count) && result.hidden_count > 0
+        ? result.hidden_count
+        : 0;
+    renderState();
+    writePopupCache();
+}
+
+async function syncBackgroundStatus() {
+    if (!api.runtime?.sendMessage) return;
+    try {
+        const [reply] = await Promise.all([
+            Promise.resolve(api.runtime.sendMessage({ type: "get_last_error" })).catch(() => null),
+            Promise.resolve(api.runtime.sendMessage({ type: "clear_badge" })).catch(() => null),
+        ]);
+        if (reply?.error) {
+            showMessage(reply.error, false);
+        }
+    } catch {}
+}
+
 async function load(page) {
     const query = { action: "list_downloads", page };
     let result = await request(query);
-    if (page && result.legacy_urls?.length) {
+    const hasLegacy = Boolean(page && result.legacy_urls?.length);
+    if (!hasLegacy) {
+        applyResult(page, result);
+    } else {
         const wanted = new Set(result.legacy_urls);
         const downloads = await api.downloads.search({ state: "complete" });
         const candidates = [];
@@ -379,25 +441,12 @@ async function load(page) {
             length += size;
         }
         if (batch.length) result = await request({ ...query, candidates: batch });
+        applyResult(page, result);
     }
-    if (api.runtime?.sendMessage) {
-        try {
-            const reply = await Promise.resolve(api.runtime.sendMessage({ type: "get_last_error" })).catch(() => null);
-            if (reply?.error) {
-                showMessage(reply.error, false);
-            }
-            await Promise.resolve(api.runtime.sendMessage({ type: "clear_badge" })).catch(() => null);
-        } catch {}
-    }
-    state.connected = true;
-    state.page = page;
-    state.pageFiles = (result.files || []).filter(file => file.available !== false);
-    state.recentFiles = (result.recent || []).filter(file => file.available !== false);
-    state.hiddenCount = Number.isInteger(result.hidden_count) && result.hidden_count > 0
-        ? result.hidden_count
-        : 0;
-    renderState();
-    await checkSitePermission(page);
+    await Promise.allSettled([
+        syncBackgroundStatus(),
+        checkSitePermission(page),
+    ]);
 }
 
 async function start() {
@@ -451,9 +500,25 @@ async function start() {
         });
     }
     try {
-        const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+        const [[tab], cached] = await Promise.all([
+            api.tabs.query({ active: true, currentWindow: true }),
+            readPopupCache(),
+        ]);
         const page = webAddress(tab?.url, true);
         state.page = page;
+        if (cached && (Array.isArray(cached.recentFiles) || Array.isArray(cached.pageFiles))) {
+            state.connected = true;
+            state.pageFiles = cached.page === page && Array.isArray(cached.pageFiles)
+                ? cached.pageFiles
+                : [];
+            state.recentFiles = Array.isArray(cached.recentFiles) ? cached.recentFiles : [];
+            state.hiddenCount = Number.isInteger(cached.hiddenCount) && cached.hiddenCount > 0
+                ? cached.hiddenCount
+                : 0;
+            if (state.pageFiles.length || state.recentFiles.length) {
+                renderState();
+            }
+        }
         await load(page);
     } catch (error) {
         describeError(error, true);

@@ -268,7 +268,7 @@ function element() {
     };
 }
 
-async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US") {
+async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US", sessionStore = null) {
     const elements = {
         summary: element(),
         "open-app": element(),
@@ -297,6 +297,15 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
         runtime: { sendNativeMessage },
         downloads: { search: async () => downloads },
     };
+    if (sessionStore) {
+        api.storage = {
+            session: {
+                set: async values => { Object.assign(sessionStore, values); },
+                get: async key => ({ [key]: sessionStore[key] }),
+                remove: async key => { delete sessionStore[key]; },
+            },
+        };
+    }
     const document = {
         documentElement: { lang: "" },
         title: "",
@@ -758,4 +767,70 @@ test("popup filters by source domain, offers retry on failure, and opens the des
     assert.equal(ui.recent.children.length, 1);
     await ui.openAppButton.click();
     assert.deepEqual(actions, ["list_downloads", "list_downloads", "open_app"]);
+});
+
+test("popup renders cached downloads immediately while refreshing from native host", async () => {
+    const page = "https://v14.vost.pw/tip/tv/4056.html";
+    const sessionStore = {
+        popup_cache_v1: {
+            page,
+            pageFiles: [{ id: 1, name: "cached-ep.mp4", folder: "Видео", page, available: true }],
+            recentFiles: [{ id: 1, name: "cached-ep.mp4", folder: "Видео", page, available: true }],
+            hiddenCount: 0,
+        },
+    };
+    let resolveNative;
+    const nativePending = new Promise(resolve => { resolveNative = resolve; });
+    const elements = {
+        summary: element(),
+        "open-app": element(),
+        filter: element(),
+        "status-bar": element(),
+        message: element(),
+        retry: element(),
+        "permission-bar": element(),
+        "grant-site": element(),
+        "page-section": element(),
+        "page-heading": element(),
+        files: element(),
+        "recent-section": element(),
+        "recent-heading": element(),
+        recent: element(),
+        footer: element(),
+        "restore-hidden": element(),
+    };
+    const api = {
+        i18n: { getUILanguage: () => "ru-RU" },
+        tabs: { query: async () => [{ url: page }] },
+        runtime: { sendNativeMessage: () => nativePending },
+        downloads: { search: async () => [] },
+        storage: {
+            session: {
+                set: async values => { Object.assign(sessionStore, values); },
+                get: async key => ({ [key]: sessionStore[key] }),
+            },
+        },
+    };
+    const document = {
+        documentElement: { lang: "" },
+        title: "",
+        getElementById: id => elements[id],
+        createElement: element,
+    };
+    const running = runInNewContext(popup, { URL, TextEncoder, browser: api, document });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(elements.files.children.length, 1);
+    assert.equal(elements.files.children[0].children[0].children[0].textContent, "cached-ep.mp4");
+
+    resolveNative({
+        ok: true,
+        legacy_urls: [],
+        files: [{ id: 2, name: "fresh-ep.mp4", folder: "Видео", page, available: true }],
+        recent: [{ id: 2, name: "fresh-ep.mp4", folder: "Видео", page, available: true }],
+        hidden_count: 0,
+    });
+    await running;
+    assert.equal(elements.files.children.length, 1);
+    assert.equal(elements.files.children[0].children[0].children[0].textContent, "fresh-ep.mp4");
+    assert.equal(sessionStore.popup_cache_v1.pageFiles[0].name, "fresh-ep.mp4");
 });

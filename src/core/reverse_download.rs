@@ -61,20 +61,11 @@ fn same_file(path: &Path, expected: &Snapshot) -> bool {
     };
     let current = Stamp::of(&metadata);
     let saved = &expected.stamp;
-    if !metadata.is_file()
-        || current.size != saved.size
-        || current.mtime != saved.mtime
-        || current.mtime_ns != saved.mtime_ns
-    {
-        return false;
-    }
-    if current == *saved {
-        return true;
-    }
-    Snapshot::read(path).is_ok_and(|observed| {
-        expected.same_content(&observed)
-            || (current.ino == saved.ino && expected.same_payload(&observed))
-    })
+    metadata.is_file()
+        && current.ino == saved.ino
+        && current.size == saved.size
+        && current.mtime == saved.mtime
+        && current.mtime_ns == saved.mtime_ns
 }
 
 fn history() -> Result<Option<Connection>> {
@@ -178,15 +169,11 @@ fn legacy_locations(
 }
 
 fn follow_transfers(
-    history: &Connection,
+    query: &mut rusqlite::Statement<'_>,
     path: &mut PathBuf,
     snapshot: &mut Snapshot,
 ) -> Result<()> {
     let mut last_id = 0i64;
-    let mut query = history.prepare(
-        "SELECT id,destination,before,after FROM origin_transfers
-         WHERE source=?1 AND hash=?2 AND id>?3 ORDER BY id",
-    )?;
     loop {
         let mut rows = query.query(params![bytes(path), snapshot.hash, last_id])?;
         let mut found = false;
@@ -214,12 +201,34 @@ fn follow_transfers(
     }
 }
 
-fn locate_origins(
+fn prepare_transfers(history: Option<&Connection>) -> Result<Option<rusqlite::Statement<'_>>> {
+    let Some(history) = history else {
+        return Ok(None);
+    };
+    let exists = history.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='origin_transfers')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(Some(history.prepare(
+        "SELECT id,destination,before,after FROM origin_transfers
+         WHERE source=?1 AND hash=?2 AND id>?3 ORDER BY id",
+    )?))
+}
+
+fn locate_origins_bounded(
     db: &Connection,
     history: Option<&Connection>,
     mut origins: Vec<Origin>,
     candidates: &[Candidate],
+    available_unique_limit: Option<usize>,
 ) -> Result<Vec<Located>> {
+    if origins.is_empty() {
+        return Ok(Vec::new());
+    }
     let hashes = origins
         .iter()
         .filter(|item| item.path.is_none())
@@ -229,18 +238,10 @@ fn locate_origins(
         Some(history) if !hashes.is_empty() => legacy_locations(history, &hashes)?,
         _ => Vec::new(),
     };
-    let follow = history
-        .map(|history| {
-            history.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='origin_transfers')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-        })
-        .transpose()?
-        .unwrap_or(false);
+    let mut transfer_query = prepare_transfers(history)?;
 
     let mut located = Vec::new();
+    let mut unique_available = HashSet::new();
     for origin in &mut origins {
         if origin.path.is_none() {
             origin.path = candidates
@@ -264,13 +265,32 @@ fn locate_origins(
             }
         }
         let mut snapshot = origin.snapshot.clone();
-        if let (true, Some(history), Some(path)) = (follow, history, origin.path.as_mut()) {
-            follow_transfers(history, path, &mut snapshot)?;
+        if let (Some(query), Some(path)) = (transfer_query.as_mut(), origin.path.as_mut()) {
+            follow_transfers(query, path, &mut snapshot)?;
         }
         let available = origin
             .path
             .as_ref()
             .is_some_and(|path| same_file(path, &snapshot));
+        if let Some(limit) = available_unique_limit {
+            let Some(path) = origin.path.as_ref().filter(|_| available) else {
+                continue;
+            };
+            if unique_available.insert(path.clone()) {
+                located.push(Located {
+                    id: origin.id,
+                    page: download_origin::web_url(&origin.page),
+                    url: origin.url.clone(),
+                    hash: snapshot.hash,
+                    path: origin.path.clone(),
+                    available,
+                });
+                if located.len() >= limit {
+                    break;
+                }
+            }
+            continue;
+        }
         located.push(Located {
             id: origin.id,
             page: download_origin::web_url(&origin.page),
@@ -282,6 +302,15 @@ fn locate_origins(
     }
 
     Ok(located)
+}
+
+fn locate_origins(
+    db: &Connection,
+    history: Option<&Connection>,
+    origins: Vec<Origin>,
+    candidates: &[Candidate],
+) -> Result<Vec<Located>> {
+    locate_origins_bounded(db, history, origins, candidates, None)
 }
 
 fn locate(
@@ -314,24 +343,7 @@ fn recent_available(
     history: Option<&Connection>,
     limit: usize,
 ) -> Result<Vec<Located>> {
-    let mut seen_paths = HashSet::new();
-    let mut result = Vec::new();
-    let located = locate_origins(db, history, recent_origins(db, 200)?, &[])?;
-    for item in located {
-        if !item.available {
-            continue;
-        }
-        let Some(path) = item.path.as_ref() else {
-            continue;
-        };
-        if seen_paths.insert(path.clone()) {
-            result.push(item);
-            if result.len() >= limit {
-                return Ok(result);
-            }
-        }
-    }
-    Ok(result)
+    locate_origins_bounded(db, history, recent_origins(db, 200)?, &[], Some(limit))
 }
 
 fn to_entry(file: Located) -> Entry {
