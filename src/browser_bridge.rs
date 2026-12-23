@@ -145,7 +145,7 @@ fn browser_targets(
     let manifest = |permission: Value| {
         let mut document = json!({
             "name": HOST,
-            "description": "Downloads Triage",
+            "description": "Sortbox",
             "path": wrapper,
             "type": "stdio",
         });

@@ -1,6 +1,6 @@
 {
-  "app.name": "Загрузки на разбор",
-  "app.brand_multiline": "Загрузки\nна разбор",
+  "app.name": "Sortbox",
+  "app.brand_multiline": "Sortbox",
   "app.local_note": "Локально · без облака",
   "app.about": "О приложении",
   "app.about_body": "Файлы обрабатываются на вашем компьютере. Данные и история не отправляются в интернет.\n\nGPL-3.0-only. Программа предоставляется без гарантий.",
@@ -48,7 +48,7 @@
   "mode.btn.resume": "Продолжить",
   "mode.btn.enable_auto": "Включить авто",
 
-  "tray.tooltip": "Загрузки на разбор · {mode}",
+  "tray.tooltip": "Sortbox · {mode}",
   "tray.mode.automatic": "автоматически",
   "tray.mode.paused": "пауза",
   "tray.mode.manual": "вручную",
@@ -299,7 +299,7 @@
   "err.page_not_found": "Страница загрузки для этого файла не найдена. Если сохранился прямой адрес, его можно открыть действием «Открыть ссылку на файл».",
   "err.file_link_not_found": "Ссылка на файл не найдена.",
   "err.multiple_origins": "Найдено несколько источников для файлов с одинаковым содержимым.",
-  "err.origins_disabled": "Включите источники загрузок в настройках «Загрузок на разбор».",
+  "err.origins_disabled": "Включите источники загрузок в настройках Sortbox.",
   "err.origin_file_changed": "Скачанный файл изменился или недоступен",
   "err.origin_no_url": "Браузер не передал адрес загрузки",
   "err.origin_changed_while_saving": "Файл изменился при сохранении источника",

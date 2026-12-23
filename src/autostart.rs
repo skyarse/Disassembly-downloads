@@ -86,7 +86,7 @@ fn write_entry(directory: &Path, exec_line: Option<&str>) -> Result<()> {
         return Ok(());
     };
     fs::create_dir_all(directory)?;
-    let text = format!("[Desktop Entry]\nType=Application\nName=Downloads Triage\nName[ru]=Загрузки на разбор\nExec={exec_line}\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n");
+    let text = format!("[Desktop Entry]\nType=Application\nName=Sortbox\nName[ru]=Sortbox\nExec={exec_line}\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n");
     if fs::read(&target).is_ok_and(|existing| existing == text.as_bytes()) {
         return Ok(());
     }

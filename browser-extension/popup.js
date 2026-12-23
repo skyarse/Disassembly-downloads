@@ -21,12 +21,12 @@ const animevostHostRe = /(?:^|\.)(?:animevost\.org|vost\.pw)$/i;
 const cacheKey = "popup_cache_v1";
 const messages = {
     en: {
-        title: "Downloads Triage",
+        title: "Sortbox",
         checking: "Checking downloads…",
         badReply: "The app returned an unexpected response.",
         requestFailed: "The app could not complete the request.",
-        repairHint: "Click \"Repair browser connection\" in Downloads Triage settings.",
-        connectTitle: "Could not reach Downloads Triage",
+        repairHint: "Click \"Repair browser connection\" in Sortbox settings.",
+        connectTitle: "Could not reach Sortbox",
         browserPrefix: "Browser: ",
         listTitle: "Could not load downloads",
         fromThisPage: "From this page",
@@ -46,12 +46,12 @@ const messages = {
         removedGone: "File was deleted or moved outside watched folders.",
     },
     ru: {
-        title: "Загрузки на разбор",
+        title: "Sortbox",
         checking: "Ищем загрузки…",
         badReply: "Приложение вернуло непонятный ответ.",
         requestFailed: "Приложение не смогло выполнить запрос.",
         repairHint: "В настройках приложения нажмите «Восстановить связь с браузером».",
-        connectTitle: "Не удалось связаться с «Загрузками на разбор»",
+        connectTitle: "Не удалось связаться с Sortbox",
         browserPrefix: "Браузер: ",
         listTitle: "Не удалось получить список загрузок",
         fromThisPage: "С этой страницы",

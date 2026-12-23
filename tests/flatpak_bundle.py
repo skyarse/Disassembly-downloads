@@ -16,7 +16,7 @@ assert metadata is not None, "The Flatpak bundle has no embedded AppStream catal
 component = ET.fromstring(gzip.decompress(metadata.get_data())).find("component")
 assert component is not None
 assert component.findtext("id") == ref.get_name() == "net.skyarse.DownloadsTriage"
-assert component.findtext("name") == "Downloads Triage"
+assert component.findtext("name") == "Sortbox"
 assert component.findtext("developer/name") == "skyarse"
 assert (component.findtext("summary") or "").strip()
 assert (component.findtext("summary[@{http://www.w3.org/XML/1998/namespace}lang='ru']") or "").strip()

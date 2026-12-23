@@ -3,8 +3,8 @@
   <id>net.skyarse.DownloadsTriage</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
-  <name>Downloads Triage</name>
-  <name xml:lang="ru">Загрузки на разбор</name>
+  <name>Sortbox</name>
+  <name xml:lang="ru">Sortbox</name>
   <summary>Review and sort downloaded files automatically</summary>
   <summary xml:lang="ru">Разбор и автоматическая сортировка загруженных файлов</summary>
   <developer id="io.github.skyarse">

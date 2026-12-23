@@ -1,4 +1,4 @@
-# Downloads Triage
+# Sortbox
 
 Local desktop application for reviewing and sorting downloaded files on Fedora KDE Plasma (Wayland). Built with a Rust engine and a Qt 6 / QML interface via CXX-Qt; runs completely offline with JSON settings and a SQLite history journal.
 
@@ -46,8 +46,8 @@ Open **Settings → Download sources**, enable browser integration, and click **
 
 What it provides (all stored locally; private/incognito downloads are ignored):
 
-- **Browser → Dolphin:** Click the extension icon on any tab (including the new-tab page) in Firefox, Chrome, Chromium, Brave, Vivaldi, Edge, LibreWolf, Floorp, or Zen (host or Flatpak) to see downloads from the current page and **Recent downloads** across sites, filter by name, folder, or site, hide entries (`×`) or restore hidden ones, open the original page (`↗`), jump into the app, and reveal files with **In Dolphin** via `org.freedesktop.FileManager1.ShowItems` even after Downloads Triage moves them to another folder or drive.
-- **Dolphin → Browser & KDE xattr:** Right-click any tracked file in Dolphin and choose **Open Download Page** or **Open File Download Link**. Downloads Triage also writes `user.xdg.origin.url` / `user.xdg.referrer.url` extended attributes so download origins remain visible in Dolphin's Information panel and survive manual moves.
+- **Browser → Dolphin:** Click the extension icon on any tab (including the new-tab page) in Firefox, Chrome, Chromium, Brave, Vivaldi, Edge, LibreWolf, Floorp, or Zen (host or Flatpak) to see downloads from the current page and **Recent downloads** across sites, filter by name, folder, or site, hide entries (`×`) or restore hidden ones, open the original page (`↗`), jump into the app, and reveal files with **In Dolphin** via `org.freedesktop.FileManager1.ShowItems` even after Sortbox moves them to another folder or drive.
+- **Dolphin → Browser & KDE xattr:** Right-click any tracked file in Dolphin and choose **Open Download Page** or **Open File Download Link**. Sortbox also writes `user.xdg.origin.url` / `user.xdg.referrer.url` extended attributes so download origins remain visible in Dolphin's Information panel and survive manual moves.
 - **Numeric download renaming:** Optionally rename files with numeric IDs (such as `_133337474.mp4`) from the saved source page title when sorting (and automatically on completion in automatic mode). On AnimeVost mirrors (`animevost.org` / `*.vost.pw`), a local content script detects the season and episode (including `frame5.php` HD download links) and formats names as `Title — 4 сезон 01 серия.mp4`.
 - **In-app source visibility & local IPC daemon:** The queue displays the download source host with a button to open the original page, and sorting rules/exclusions can filter by source domain. While the app runs in the tray, a local Unix IPC socket handles browser requests instantly (avoiding AppImage extraction overhead in Flatpak Firefox) and raises the existing window on relaunch.
 
