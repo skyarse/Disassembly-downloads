@@ -580,6 +580,11 @@ pub struct Engine {
     startup_warning: Option<String>,
     first_run: bool,
 }
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self._lock);
+    }
+}
 fn bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
