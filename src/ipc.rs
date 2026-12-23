@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
     time::Duration,
@@ -126,7 +126,7 @@ impl DaemonIpc {
     pub fn start(
         state_dir: &Path,
         ui_results: mpsc::Sender<String>,
-        engine_commands: mpsc::SyncSender<String>,
+        engine_commands: Arc<Mutex<Option<mpsc::SyncSender<String>>>>,
     ) -> Result<Self> {
         let path = socket_path_in(state_dir);
         if let Some(parent) = path.parent() {
@@ -159,7 +159,11 @@ impl DaemonIpc {
                     let _ = ui_results.send(r#"{"ipc_action":"show"}"#.to_string());
                 }
                 if recorded {
-                    let _ = engine_commands.try_send(r#"{"op":"scan"}"#.to_string());
+                    if let Ok(guard) = engine_commands.lock() {
+                        if let Some(sender) = guard.as_ref() {
+                            let _ = sender.try_send(r#"{"op":"scan"}"#.to_string());
+                        }
+                    }
                 }
                 if let Ok(encoded) = serde_json::to_vec(&reply) {
                     let _ = write_frame(&mut stream, &encoded);
@@ -183,9 +187,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (ui_tx, ui_rx) = mpsc::channel();
         let (cmd_tx, _cmd_rx) = mpsc::sync_channel(4);
+        let shared_tx = Arc::new(Mutex::new(Some(cmd_tx)));
         let sock_path = socket_path_in(temp.path());
         {
-            let _ipc = DaemonIpc::start(temp.path(), ui_tx, cmd_tx).unwrap();
+            let _ipc = DaemonIpc::start(temp.path(), ui_tx, shared_tx).unwrap();
             assert!(sock_path.exists());
             assert!(try_show_at(&sock_path));
             let msg = ui_rx.recv_timeout(Duration::from_secs(2)).unwrap();

@@ -684,16 +684,16 @@ ApplicationWindow {
         }
     }
     Shortcut { sequence: "F5"; onActivated: if (!busy && !anyDialogOpen) send({op: "scan"}) }
-    Shortcut { sequence: StandardKey.Refresh; onActivated: if (!busy && !anyDialogOpen) send({op: "scan"}) }
+    Shortcut { sequence: "Ctrl+R"; onActivated: if (!busy && !anyDialogOpen) send({op: "scan"}) }
     Shortcut { sequence: "Ctrl+1"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 0 }
     Shortcut { sequence: "Ctrl+2"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 1 }
     Shortcut { sequence: "Ctrl+3"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 2 }
     Shortcut { sequence: "Ctrl+4"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 3 }
     Shortcut { sequence: "Ctrl+5"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 4 }
-    Shortcut { sequence: StandardKey.Find; onActivated: { if (anyDialogOpen) return; if (tabs.currentIndex === 0 && queueFilter.visible) queueFilter.forceActiveFocus(); else if (tabs.currentIndex === 3) historyFilter.forceActiveFocus() } }
+    Shortcut { sequence: "Ctrl+F"; onActivated: { if (anyDialogOpen) return; if (tabs.currentIndex === 0 && queueFilter.visible) queueFilter.forceActiveFocus(); else if (tabs.currentIndex === 3) historyFilter.forceActiveFocus() } }
     Shortcut { sequence: "Ctrl+A"; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen) selectAllReady() }
     Shortcut { sequence: "Escape"; onActivated: if (!anyDialogOpen && Object.keys(selected).length > 0) selected = ({}) }
-    Shortcut { sequence: StandardKey.Delete; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen && Object.keys(selected).length > 0) requestTrash(visibleQueueRows.filter(row => selected[row.id])) }
+    Shortcut { sequence: "Delete"; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen && Object.keys(selected).length > 0) requestTrash(visibleQueueRows.filter(row => selected[row.id])) }
     Sheet {
         id: deleteConfirm
         title: tr("dialog.delete_confirm.title")
