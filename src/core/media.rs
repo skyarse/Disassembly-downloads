@@ -61,13 +61,6 @@ fn natural_season(name: &str) -> Option<String> {
     ];
     for (idx, &token) in tokens.iter().enumerate() {
         if token == "сезон" || token == "season" {
-            if let Some(next) = tokens.get(idx + 1) {
-                if let Ok(n) = next.parse::<u32>() {
-                    if let Some(formatted) = format_season_number(n) {
-                        return Some(formatted);
-                    }
-                }
-            }
             if idx > 0 {
                 let prev = tokens[idx - 1];
                 if let Ok(n) = prev.parse::<u32>() {
@@ -80,6 +73,18 @@ fn natural_season(name: &str) -> Option<String> {
                 }
                 if idx >= 2 && matches!(prev, "й" | "st" | "nd" | "rd" | "th") {
                     if let Ok(n) = tokens[idx - 2].parse::<u32>() {
+                        if let Some(formatted) = format_season_number(n) {
+                            return Some(formatted);
+                        }
+                    }
+                }
+            }
+            if let Some(next) = tokens.get(idx + 1) {
+                let next_is_episode = tokens.get(idx + 2).is_some_and(|after| {
+                    matches!(*after, "серия" | "серии" | "эпизод" | "episode" | "ep")
+                });
+                if !next_is_episode {
+                    if let Ok(n) = next.parse::<u32>() {
                         if let Some(formatted) = format_season_number(n) {
                             return Some(formatted);
                         }
