@@ -123,8 +123,6 @@ jobs:
             flatpak run --user --branch="$channel" \
             --filesystem="$smoke_tmp" \
             --filesystem="$PWD/dist" \
-            --env=XDG_CONFIG_HOME \
-            --env=XDG_DATA_HOME \
             --env=QT_QPA_PLATFORM=wayland \
             --env=QT_QUICK_BACKEND=software \
             --env=QT_QUICK_CONTROLS_STYLE=Basic \

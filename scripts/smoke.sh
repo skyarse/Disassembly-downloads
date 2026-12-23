@@ -87,7 +87,15 @@ for attempt in $(seq 1 15); do
 done
 if [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then cat "$smoke_root/weston.log"; exit 1; fi
 export QT_QPA_PLATFORM=wayland
-if [[ $# -eq 0 ]]; then set -- target/release/downloads-triage; fi
+if [[ $# -eq 0 ]]; then
+    set -- target/release/downloads-triage
+elif [[ "${1:-}" == "flatpak" && "${2:-}" == "run" ]]; then
+    shift 2
+    set -- flatpak run \
+        "--env=XDG_CONFIG_HOME=$XDG_CONFIG_HOME" \
+        "--env=XDG_DATA_HOME=$XDG_DATA_HOME" \
+        "$@"
+fi
 mkdir -p dist
 smoke_options=()
 smoke_image="screenshot.png"
