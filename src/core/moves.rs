@@ -447,7 +447,7 @@ impl Engine {
         self.execute_groups(&[group], batch)
     }
 
-    fn copy_has_progress(&self, id: i64) -> Result<bool> {
+    pub(super) fn copy_has_progress(&self, id: i64) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM copies WHERE operation=?1 AND fingerprint IS NOT NULL)",
             [id],

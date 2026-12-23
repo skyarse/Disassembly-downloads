@@ -3,9 +3,9 @@ use anyhow::{bail, ensure, Context, Result};
 use cxx_qt_lib::QUrl;
 use rusqlite::{params, Connection, OpenFlags};
 use std::{
-    ffi::OsString,
+    ffi::{CString, OsString},
     fs::{self, OpenOptions},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };

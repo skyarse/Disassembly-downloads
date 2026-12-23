@@ -1383,12 +1383,13 @@ impl Engine {
         } else {
             HashMap::new()
         };
-        let rule_extensions: Vec<&str> = self
+        let rule_extensions: Vec<String> = self
             .config
             .rules
             .iter()
-            .flat_map(|rule| rule.condition.extensions.iter().map(String::as_str))
+            .flat_map(|rule| rule.condition.extensions.iter().cloned())
             .collect();
+        let rule_ext_refs: Vec<&str> = rule_extensions.iter().map(String::as_str).collect();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()) as i64;
@@ -1458,7 +1459,7 @@ impl Engine {
                     .as_ref()
                     .and_then(|db| download_origin::title_for_file(db, &path, &stamp))
                     .and_then(|title| {
-                        download_origin::numeric_renamed_filename(&path, &title, &rule_extensions)
+                        download_origin::numeric_renamed_filename(&path, &title, &rule_ext_refs)
                     })
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
@@ -1904,18 +1905,6 @@ impl Engine {
             return Err(error);
         }
         Ok(())
-    }
-    fn copy_has_progress(&self, id: i64) -> Result<bool> {
-        let row = self.db.query_row(
-            "SELECT temporary, holding FROM copies WHERE operation=?1",
-            [id],
-            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-        );
-        match row {
-            Ok((temp, holding)) => Ok(present(&from_bytes(temp)) || present(&from_bytes(holding))),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
     }
     #[allow(clippy::too_many_arguments)]
     fn finish_transfer(
@@ -3823,10 +3812,11 @@ mod tests {
         assert_eq!(row["category_id"], "pictures");
         assert_eq!(row["destination"], "Картинки/Сезон 02");
         assert_eq!(row["action"], "move");
+        let dest = row["destination"].clone();
 
         let plan = command(
             &mut engine,
-            json!({"op": "plan_move", "items": [{"id": token, "folder": row["destination"]}]}),
+            json!({"op": "plan_move", "items": [{"id": token, "folder": dest}]}),
         );
         assert_eq!(plan["error"], "");
         let applied = command(
