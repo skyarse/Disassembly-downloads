@@ -1112,6 +1112,15 @@ mod tests {
             .unwrap(),
             "О моём перерождении в меч — S02E06.mp4"
         );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_133337474.mp4"),
+                "Вечная воля — 4 сезон 01 серия",
+                &[],
+            )
+            .unwrap(),
+            "Вечная воля — 4 сезон 01 серия.mp4"
+        );
     }
 
     #[test]

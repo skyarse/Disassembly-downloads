@@ -195,7 +195,7 @@ test("resolves blob and same-site downloads without attaching unrelated active t
     );
     assert.equal(
         sent[3].title,
-        "О моём перерождении в меч — S02E06"
+        "О моём перерождении в меч — 2 сезон 06 серия"
     );
 });
 
@@ -567,6 +567,48 @@ test("animevost content script parses Cyrillic episodes, unicode escapes, season
     assert.equal(cyrillicSlashSent[0].title, "Фейт / Ночь схватки");
     assert.equal(cyrillicSlashSent[0].season, 0);
 
+    // Strip Latin title even when season sits after slash, without spaces around slash, or without slash
+    for (const rawHeading of [
+        "Вечная воля / Yi Nian Yong Heng: Wanjie Ji (четвёртый сезон) [1-52 из 52]",
+        "Вечная воля/Yi Nian Yong Heng: Wanjie Ji (4 сезон) [1-52 из 52]",
+        "Вечная воля Yi Nian Yong Heng: Wanjie Ji (4-й сезон) [1-52 из 52]",
+    ]) {
+        const stripped = [];
+        runInNewContext(animevost, {
+            top: topObj,
+            self: topObj,
+            browser: { runtime: { sendMessage: msg => stripped.push(msg) } },
+            document: {
+                ...fakeDocument,
+                querySelector: sel => sel === ".shortstoryHead h1" ? makeEl(rawHeading) : null,
+            },
+            location: { href: "https://v14.vost.pw/tip/tv/999-will.html" },
+            setTimeout: () => {},
+        });
+        assert.equal(stripped[0].title, "Вечная воля", `failed on: ${rawHeading}`);
+        assert.equal(stripped[0].season, 4, `season failed on: ${rawHeading}`);
+    }
+
+    // Keep colon subtitles and multi-slash Russian halves while stripping trailing Latin halves
+    for (const [rawHeading, expectedTitle] of [
+        ["Фейт / Ночь схватки / Fate / stay night [1-24 из 24]", "Фейт / Ночь схватки"],
+        ["Невероятные приключения ДжоДжо: Stone Ocean [1-12 из 12]", "Невероятные приключения ДжоДжо: Stone Ocean"],
+    ]) {
+        const checked = [];
+        runInNewContext(animevost, {
+            top: topObj,
+            self: topObj,
+            browser: { runtime: { sendMessage: msg => checked.push(msg) } },
+            document: {
+                ...fakeDocument,
+                querySelector: sel => sel === ".shortstoryHead h1" ? makeEl(rawHeading) : null,
+            },
+            location: { href: "https://v14.vost.pw/tip/tv/2-sub.html" },
+            setTimeout: () => {},
+        });
+        assert.equal(checked[0].title, expectedTitle);
+    }
+
     // Iframe (frame5.php) sends playId + 720p download link numeric IDs
     const frameSent = [];
     runInNewContext(animevost, {
@@ -589,7 +631,7 @@ test("animevost content script parses Cyrillic episodes, unicode escapes, season
     assert.deepEqual(JSON.parse(JSON.stringify(frameSent[0].downloadIds)), ["999888777"]);
 });
 
-test("background maps frame5 HD download IDs to S02E06, defaults season 1 to S01E, and supports Chrome MV3 sendResponse", async () => {
+test("background maps frame5 HD download IDs to Russian season/episode format and supports Chrome MV3 sendResponse", async () => {
     const sent = [];
     const pageUrl = "https://v14.vost.pw/tip/tv/4056-tensei.html";
     const run = start("chrome", {
@@ -631,9 +673,9 @@ test("background maps frame5 HD download IDs to S02E06, defaults season 1 to S01
     await run.onCreated({ id: 7, incognito: false });
     await run.handler({ id: 7, state: { current: "complete" } });
     assert.equal(sent[0].page, pageUrl);
-    assert.equal(sent[0].title, "О моём перерождении в меч — S02E06");
+    assert.equal(sent[0].title, "О моём перерождении в меч — 2 сезон 06 серия");
 
-    // Season 1 defaults cleanly to S01E03, and OVA stays intact
+    // Season 1 defaults cleanly to "1 сезон 03 серия", and Latin tail is stripped even if passed in raw title
     const s1Sent = [];
     const s1Url = "https://animevost.org/tip/tv/100-show.html";
     const s1Run = start("browser", {
@@ -645,18 +687,48 @@ test("background maps frame5 HD download IDs to S02E06, defaults season 1 to S01
     }, async (_, payload) => {
         s1Sent.push(JSON.parse(JSON.stringify(payload)));
         return { ok: true };
-    }, [{ url: s1Url, title: "Новое аниме", active: true, lastAccessed: 100 }]);
+    }, [{ url: s1Url, title: "Новое аниме / New Anime", active: true, lastAccessed: 100 }]);
     await new Promise(resolve => s1Run.onMessage({
         type: "page_meta",
         url: s1Url,
-        title: "Новое аниме",
+        title: "Новое аниме / New Anime",
         season: 0,
         episode: "3 серия",
         episodesById: { "555444333": "3 серия" },
     }, { tab: { url: s1Url, incognito: false } }, resolve));
     await s1Run.onCreated({ id: 7, incognito: false });
     await s1Run.handler({ id: 7, state: { current: "complete" } });
-    assert.equal(s1Sent[0].title, "Новое аниме — S01E03");
+    assert.equal(s1Sent[0].title, "Новое аниме — 1 сезон 03 серия");
+
+    // Season 4, episode 1 strips Latin tail cleanly: "Вечная воля — 4 сезон 01 серия"
+    const s4Sent = [];
+    const s4Url = "https://v14.vost.pw/tip/tv/999-will.html";
+    const s4Run = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/777666555.mp4",
+        url: "https://d2.vost.pw/777666555.mp4",
+        referrer: "https://v14.vost.pw/frame5.php?play=777666555",
+        fileSize: 100000,
+    }, async (_, payload) => {
+        s4Sent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, [{
+        url: s4Url,
+        title: "Вечная воля / Yi Nian Yong Heng: Wanjie Ji (4 сезон) [1-52 из 52]",
+        active: true,
+        lastAccessed: 100,
+    }]);
+    await new Promise(resolve => s4Run.onMessage({
+        type: "page_meta",
+        url: s4Url,
+        title: "Вечная воля Yi Nian Yong Heng: Wanjie Ji",
+        season: 4,
+        episode: "1 серия",
+        episodesById: { "777666555": "1 серия" },
+    }, { tab: { url: s4Url, incognito: false } }, resolve));
+    await s4Run.onCreated({ id: 7, incognito: false });
+    await s4Run.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(s4Sent[0].title, "Вечная воля — 4 сезон 01 серия");
 });
 
 test("background keeps closed-tab specific referrer, avoids episode on images, and handles fast completion race", async () => {

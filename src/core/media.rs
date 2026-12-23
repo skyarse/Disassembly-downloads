@@ -292,6 +292,10 @@ mod tests {
             season(Path::new("Title — S02E06.mp4")).as_deref(),
             Some("02")
         );
+        assert_eq!(
+            season(Path::new("Вечная воля — 4 сезон 01 серия.mp4")).as_deref(),
+            Some("04")
+        );
         assert_eq!(season(Path::new("Show.S02E03abc.mkv")), None);
         assert_eq!(season(Path::new("DS02E03.png")), None);
         let paths = [
