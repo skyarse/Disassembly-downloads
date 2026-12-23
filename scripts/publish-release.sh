@@ -17,9 +17,13 @@ else
     gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes
 fi
 
+flatpak_bundle="dist/Downloads-Triage-${RELEASE_VERSION}-x86_64.flatpak"
+test -f "$flatpak_bundle"
+
 assets=(
     dist/Downloads-Triage-x86_64.AppImage
     dist/Downloads-Triage-x86_64.AppImage.zsync
+    "$flatpak_bundle"
     dist/SHA256SUMS
     dist/SOURCE_COMMIT
     dist/BUILD_TOOLS.json

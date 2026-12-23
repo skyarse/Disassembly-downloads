@@ -13,7 +13,7 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     outputs:
       release_version: ${{ steps.release.outputs.version }}
     env:
@@ -32,6 +32,22 @@ jobs:
           version=$(python3 scripts/release-version.py)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "DOWNLOADS_TRIAGE_VERSION=$version" >> "$GITHUB_ENV"
+          python3 - "$version" <<'PY'
+          import datetime as dt, pathlib, re, sys
+          version = sys.argv[1]
+          path = pathlib.Path("packaging/net.skyarse.DownloadsTriage.metainfo.xml")
+          text = path.read_text(encoding="utf-8")
+          if f'version="{version}"' not in text:
+              today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+              updated, count = re.subn(
+                  r"  <releases>",
+                  f'  <releases>\n    <release version="{version}" date="{today}"/>',
+                  text,
+                  count=1,
+              )
+              assert count == 1, "Expected <releases> block in metainfo"
+              path.write_text(updated, encoding="utf-8")
+          PY
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: rust-cache
         with:
@@ -49,7 +65,7 @@ jobs:
             sudo sed -Ei 's#https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?#https://archive.ubuntu.com/ubuntu/#g' "$mirrors"
           fi
           sudo apt-get update
-          sudo apt-get install -y build-essential lld pkg-config ripgrep qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-wayland qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs qml6-module-qt-labs-folderlistmodel qml6-module-qt-labs-platform qml6-module-qtqml-workerscript qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml-models libgl1-mesa-dev libxkbcommon-dev libxcb-cursor0 libfuse2t64 weston dbus-x11 gdb python3-dbus python3-gi
+          sudo apt-get install -y appstream build-essential desktop-file-utils flatpak flatpak-builder gir1.2-flatpak-1.0 librsvg2-common lld pkg-config ripgrep qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-wayland qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-dialogs qml6-module-qt-labs-folderlistmodel qml6-module-qt-labs-platform qml6-module-qtqml-workerscript qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml-models libgl1-mesa-dev libxkbcommon-dev libxcb-cursor0 libfuse2t64 weston dbus-x11 gdb python3-dbus python3-gi
       - name: Install pinned Rust
         run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
       - name: Check formatting, lints, and frozen dependencies
@@ -79,6 +95,42 @@ jobs:
         run: DOWNLOADS_UI_CASE=dark APPIMAGE_EXTRACT_AND_RUN=1 bash scripts/smoke.sh dist/Downloads-Triage-x86_64.AppImage
       - name: Verify unattended sorting while editing rules
         run: DOWNLOADS_UI_CASE=automation APPIMAGE_EXTRACT_AND_RUN=1 bash scripts/smoke.sh dist/Downloads-Triage-x86_64.AppImage
+      - name: Package and verify Flatpak
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${DOWNLOADS_TRIAGE_VERSION:-$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')}"
+          channel=dev
+          bundle="Downloads-Triage-${version}-dev-x86_64.flatpak"
+          if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            channel=stable
+            bundle="Downloads-Triage-${version}-x86_64.flatpak"
+          fi
+          DOWNLOADS_TRIAGE_CHANNEL="$channel" DOWNLOADS_TRIAGE_VERSION="$version" \
+            bash packaging/build-flatpak.sh "$PWD/dist/$bundle"
+          flatpak --user install -y --no-deps --bundle "dist/$bundle"
+          app=net.skyarse.DownloadsTriage
+          flatpak --user info --show-ref "$app//$channel" | grep -Fx "app/$app/x86_64/$channel"
+          installed=$(flatpak --user info --show-location "$app//$channel")
+          test -x "$installed/files/bin/downloads-triage"
+          test -s "$installed/files/share/licenses/$app/LICENSE"
+          desktop="$installed/export/share/applications/$app.desktop"
+          desktop-file-validate "$desktop"
+          python3 tests/flatpak_bundle.py "dist/$bundle" "$desktop"
+          smoke_tmp="$RUNNER_TEMP/flatpak-smoke"
+          mkdir -p "$smoke_tmp"
+          TMPDIR="$smoke_tmp" bash scripts/smoke.sh \
+            flatpak run --user --branch="$channel" \
+            --filesystem="$smoke_tmp" \
+            --filesystem="$PWD/dist" \
+            --env=XDG_CONFIG_HOME \
+            --env=XDG_DATA_HOME \
+            --env=QT_QPA_PLATFORM=wayland \
+            --env=QT_QUICK_BACKEND=software \
+            --env=QT_QUICK_CONTROLS_STYLE=Basic \
+            --env=QT_IM_MODULE=compose \
+            "$app"
+          (cd dist && sha256sum "$bundle" >> SHA256SUMS)
       - name: Verify artifact checksum
         working-directory: dist
         run: sha256sum --check SHA256SUMS
@@ -106,6 +158,7 @@ jobs:
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' }}
       appimage-artifact: downloads-triage-x86_64-${{ github.sha }}
+      flatpak-artifact: downloads-triage-x86_64-${{ github.sha }}
       sarif-category: downloads-triage
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

@@ -70,6 +70,12 @@ pub fn socket_path_in(state_dir: &Path) -> PathBuf {
         return primary;
     }
     if let Some(runtime) = dirs::runtime_dir() {
+        if let Some(app_id) = crate::browser_bridge::flatpak_app_id() {
+            let candidate = runtime.join("app").join(app_id).join("daemon.sock");
+            if candidate.as_os_str().len() < 100 {
+                return candidate;
+            }
+        }
         let candidate = runtime.join("downloads-triage.sock");
         if candidate.as_os_str().len() < 100 {
             return candidate;

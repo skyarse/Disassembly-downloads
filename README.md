@@ -6,7 +6,19 @@ Local desktop application for reviewing and sorting downloaded files on Fedora K
 
 *Preview capture from a verification build with sample files.*
 
-## Quick Start (AppImage)
+## Quick Start
+
+### Flatpak
+
+Download `Downloads-Triage-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in [GitHub Actions](https://github.com/skyarse/Disassembly-downloads/actions)):
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+flatpak install --user Downloads-Triage-<version>-x86_64.flatpak
+flatpak run net.skyarse.DownloadsTriage
+```
+
+### AppImage
 
 1. Download `Downloads-Triage-x86_64.AppImage` from [GitHub Releases](https://github.com/skyarse/Disassembly-downloads/releases/latest).
 2. Make it executable in file properties (or `chmod +x Downloads-Triage-x86_64.AppImage`) and run it.

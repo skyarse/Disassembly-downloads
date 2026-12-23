@@ -85,6 +85,37 @@ enum Request {
     Download(DownloadMessage),
 }
 
+pub(crate) fn is_valid_flatpak_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.contains('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub(crate) fn flatpak_app_id() -> Option<String> {
+    if !Path::new("/.flatpak-info").is_file() {
+        return None;
+    }
+    std::env::var("FLATPAK_ID").ok().filter(|id| is_valid_flatpak_id(id))
+}
+
+pub(crate) fn host_config_dir() -> Option<PathBuf> {
+    if flatpak_app_id().is_some() {
+        if let Some(home) = dirs::home_dir() {
+            return Some(home.join(".config"));
+        }
+    }
+    dirs::config_dir()
+}
+
+pub(crate) fn host_data_local_dir() -> Option<PathBuf> {
+    if flatpak_app_id().is_some() {
+        if let Some(home) = dirs::home_dir() {
+            return Some(home.join(".local/share"));
+        }
+    }
+    dirs::data_local_dir()
+}
+
 pub fn executable() -> Result<PathBuf> {
     match std::env::var_os("APPIMAGE") {
         Some(path) => Ok(PathBuf::from(path)),
@@ -258,7 +289,7 @@ fn registrations(home: &Path, config: &Path, wrapper: &Path) -> Vec<(PathBuf, Va
 
 pub fn registered_browsers() -> Vec<String> {
     let (Some(home), Some(config), Ok(data)) =
-        (dirs::home_dir(), dirs::config_dir(), data_directory())
+        (dirs::home_dir(), host_config_dir(), data_directory())
     else {
         return Vec::new();
     };
@@ -300,13 +331,19 @@ fn is_owned_manifest(path: &Path) -> Result<bool> {
 
 pub fn install(executable: &Path) -> Result<()> {
     let home = dirs::home_dir().context("Не найдена домашняя папка")?;
-    let config = dirs::config_dir().context("Не найдена папка настроек")?;
+    let config = host_config_dir().context("Не найдена папка настроек")?;
     install_in(&home, &config, &data_directory()?, executable)
+}
+
+pub fn install_flatpak(app_id: &str) -> Result<()> {
+    let home = dirs::home_dir().context("Не найдена домашняя папка")?;
+    let config = host_config_dir().context("Не найдена папка настроек")?;
+    install_flatpak_in(&home, &config, &data_directory()?, app_id)
 }
 
 pub fn uninstall() -> Result<()> {
     let home = dirs::home_dir().context("Не найдена домашняя папка")?;
-    let config = dirs::config_dir().context("Не найдена папка настроек")?;
+    let config = host_config_dir().context("Не найдена папка настроек")?;
     uninstall_in(&home, &config, &data_directory()?)
 }
 
@@ -343,7 +380,6 @@ fn shell_quote(path: &Path) -> Result<String> {
 }
 
 fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Result<()> {
-    let wrapper = data.join("browser-bridge");
     let socket = crate::ipc::socket_path_in(data);
     let data_home = data.parent().unwrap_or(home);
     let quoted_data_home = shell_quote(data_home)?;
@@ -372,6 +408,36 @@ fn install_in(home: &Path, config: &Path, data: &Path, executable: &Path) -> Res
          fi\n\
          exec '{quote}' --record-download\n"
     );
+    write_bridge_files(home, config, data, &script)
+}
+
+fn install_flatpak_in(home: &Path, config: &Path, data: &Path, app_id: &str) -> Result<()> {
+    ensure!(is_valid_flatpak_id(app_id), "Недопустимый ID Flatpak");
+    let socket = crate::ipc::socket_path_in(data);
+    let quoted_socket = shell_quote(&socket)?;
+    let script = format!(
+        "#!/bin/sh\n\
+         {WRAPPER_MARKER}\n\
+         SOCK='{quoted_socket}'\n\
+         if [ -S \"$SOCK\" ] && command -v python3 >/dev/null 2>&1; then\n\
+           python3 -c '{SOCKET_PROXY_PY}' \"$SOCK\"\n\
+           rc=$?\n\
+           if [ \"$rc\" -eq 0 ]; then\n\
+             exit 0\n\
+           elif [ \"$rc\" -ne 75 ]; then\n\
+             exit \"$rc\"\n\
+           fi\n\
+         fi\n\
+         if [ -f /.flatpak-info ] && command -v flatpak-spawn >/dev/null 2>&1; then\n\
+           exec flatpak-spawn --host flatpak run '{app_id}' --record-download\n\
+         fi\n\
+         exec flatpak run '{app_id}' --record-download\n"
+    );
+    write_bridge_files(home, config, data, &script)
+}
+
+fn write_bridge_files(home: &Path, config: &Path, data: &Path, script: &str) -> Result<()> {
+    let wrapper = data.join("browser-bridge");
     let manifests = registrations(home, config, &wrapper);
     for (path, _) in &manifests {
         if path_exists(path)? {
@@ -824,5 +890,19 @@ mod tests {
         let fallback_out = child.wait_with_output().unwrap();
         assert_eq!(fallback_out.status.code(), Some(99));
         assert!(String::from_utf8_lossy(&fallback_out.stderr).contains("FALLBACK_INVOKED"));
+    }
+
+    #[test]
+    fn flatpak_installation_uses_flatpak_run_in_wrapper() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let config = home.join(".config");
+        let data = home.join(".var/app/net.skyarse.DownloadsTriage/data/downloads-triage");
+        install_flatpak_in(&home, &config, &data, "net.skyarse.DownloadsTriage").unwrap();
+        let wrapper = data.join("browser-bridge");
+        let script = fs::read_to_string(&wrapper).unwrap();
+        assert!(script.contains("exec flatpak run 'net.skyarse.DownloadsTriage' --record-download"));
+        assert!(script.contains("flatpak-spawn --host flatpak run 'net.skyarse.DownloadsTriage'"));
+        assert!(install_flatpak_in(&home, &config, &data, "bad id").is_err());
     }
 }
