@@ -33,7 +33,7 @@ appstreamcli validate --no-net "$project_dir/packaging/$app.metainfo.xml"
 
 src_stage="$build/src"
 mkdir -p "$src_stage/.cargo"
-for item in Cargo.toml Cargo.lock build.rs LICENSE src qml packaging browser-extension; do
+for item in Cargo.toml Cargo.lock build.rs LICENSE src qml locales packaging browser-extension; do
     cp -a "$project_dir/$item" "$src_stage/$item"
 done
 
