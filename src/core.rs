@@ -1471,9 +1471,7 @@ impl Engine {
                 self.config
                     .decision_with_origin(&path, origin_host.as_deref())
             };
-            let category_id = decision
-                .map(|(_, c)| c.id.clone())
-                .unwrap_or_default();
+            let category_id = decision.map(|(_, c)| c.id.clone()).unwrap_or_default();
             let mut destination = decision
                 .map(|(_, c)| {
                     if c.volume.is_some() || c.device.is_some() {
@@ -1762,15 +1760,21 @@ impl Engine {
     fn notify_desktop(&self, body: &str) {
         if cfg!(test)
             || body.is_empty()
-            || std::env::args_os()
-                .any(|arg| arg == "--smoke-test" || arg == "--automation-test")
+            || std::env::args_os().any(|arg| arg == "--smoke-test" || arg == "--automation-test")
         {
             return;
         }
         let lang = crate::i18n::resolve_language(&self.config.language);
         let title = crate::i18n::text(lang, "app.name");
         let _ = host_command("notify-send")
-            .args(["--app-name", &title, "--icon", "folder-download", &title, body])
+            .args([
+                "--app-name",
+                &title,
+                "--icon",
+                "folder-download",
+                &title,
+                body,
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3812,7 +3816,10 @@ mod tests {
 
         let token = ready(&mut engine);
         let row = &engine.queue[0];
-        assert_eq!(row["planned_name"], "О моём перерождении в меч — S02E06.mp4");
+        assert_eq!(
+            row["planned_name"],
+            "О моём перерождении в меч — S02E06.mp4"
+        );
         assert_eq!(row["category_id"], "pictures");
         assert_eq!(row["destination"], "Картинки/Сезон 02");
         assert_eq!(row["action"], "move");
