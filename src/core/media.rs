@@ -80,9 +80,9 @@ fn natural_season(name: &str) -> Option<String> {
                 }
             }
             if let Some(next) = tokens.get(idx + 1) {
-                let next_is_episode = tokens.get(idx + 2).is_some_and(|after| {
-                    matches!(*after, "серия" | "серии" | "эпизод" | "episode" | "ep")
-                });
+                let next_is_episode = tokens
+                    .get(idx + 2)
+                    .is_some_and(|after| matches!(*after, "серия" | "серии" | "эпизод"));
                 if !next_is_episode {
                     if let Ok(n) = next.parse::<u32>() {
                         if let Some(formatted) = format_season_number(n) {
