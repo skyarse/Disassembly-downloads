@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>net.skyarse.DownloadsTriage</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Sortbox</name>
+  <name xml:lang="ru">Sortbox</name>
+  <summary>Review and sort downloaded files automatically</summary>
+  <summary xml:lang="ru">Разбор и автоматическая сортировка загруженных файлов</summary>
+  <developer id="io.github.skyarse">
+    <name>skyarse</name>
+  </developer>
+  <description>
+    <p>Review and automatically sort downloaded files across folders and drives using rules, exclusions, series season detection, and browser download-origin tracking. Built with a Rust engine and Qt 6 / QML interface with atomic moves, SQLite history, and full undo.</p>
+    <p xml:lang="ru">Разбирайте и автоматически сортируйте загруженные файлы по папкам и дискам с правилами, исключениями, определением сезонов и отслеживанием источников загрузок из браузера. Атомарные перемещения, журнал операций в SQLite и полная отмена.</p>
+  </description>
+  <launchable type="desktop-id">net.skyarse.DownloadsTriage.desktop</launchable>
+  <url type="homepage">https://github.com/skyarse/Disassembly-downloads</url>
+  <url type="bugtracker">https://github.com/skyarse/Disassembly-downloads/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.3.4" date="2026-12-24"/>
+    <release version="0.3.3" date="2026-12-23"/>
+    <release version="0.3.2" date="2026-12-15"/>
+  </releases>
+</component>

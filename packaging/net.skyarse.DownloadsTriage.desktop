@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Downloads Triage
-Name[ru]=Загрузки на разбор
+Name=Sortbox
+Name[ru]=Sortbox
 Comment=Review and sort downloaded files
 Comment[ru]=Разбор и сортировка загруженных файлов
 Exec=downloads-triage

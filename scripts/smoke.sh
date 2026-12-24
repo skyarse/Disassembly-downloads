@@ -13,6 +13,7 @@ cleanup() {
     rm -rf "$smoke_root"
 }
 trap cleanup EXIT
+export FLATPAK_USER_DIR="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}"
 export XDG_CONFIG_HOME="$smoke_root/config"
 export XDG_DATA_HOME="$smoke_root/data"
 export XDG_RUNTIME_DIR="$smoke_root/runtime"
@@ -87,7 +88,15 @@ for attempt in $(seq 1 15); do
 done
 if [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then cat "$smoke_root/weston.log"; exit 1; fi
 export QT_QPA_PLATFORM=wayland
-if [[ $# -eq 0 ]]; then set -- target/release/downloads-triage; fi
+if [[ $# -eq 0 ]]; then
+    set -- target/release/downloads-triage
+elif [[ "${1:-}" == "flatpak" && "${2:-}" == "run" ]]; then
+    shift 2
+    set -- flatpak run --command=env "$@" \
+        "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" \
+        "XDG_DATA_HOME=$XDG_DATA_HOME" \
+        downloads-triage
+fi
 mkdir -p dist
 smoke_options=()
 smoke_image="screenshot.png"

@@ -38,6 +38,35 @@ pub(crate) fn executable_argument(path: &Path) -> Result<String> {
 }
 
 pub fn set(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
+    let exec_line = if enable {
+        ensure!(
+            executable.is_absolute() && executable.is_file(),
+            "Не найден исполняемый файл приложения"
+        );
+        Some(format!(
+            "/usr/bin/env -- {} --background",
+            executable_argument(executable)?
+        ))
+    } else {
+        None
+    };
+    write_entry(directory, exec_line.as_deref())
+}
+
+pub fn set_flatpak(directory: &Path, app_id: &str, enable: bool) -> Result<()> {
+    let exec_line = if enable {
+        ensure!(
+            crate::browser_bridge::is_valid_flatpak_id(app_id),
+            "Недопустимый ID Flatpak"
+        );
+        Some(format!("flatpak run {app_id} --background"))
+    } else {
+        None
+    };
+    write_entry(directory, exec_line.as_deref())
+}
+
+fn write_entry(directory: &Path, exec_line: Option<&str>) -> Result<()> {
     let target = directory.join("net.skyarse.DownloadsTriage.desktop");
     if let Ok(metadata) = fs::symlink_metadata(&target) {
         ensure!(
@@ -49,19 +78,15 @@ pub fn set(directory: &Path, executable: &Path, enable: bool) -> Result<()> {
             "Существующая запись автозапуска не создана этим приложением"
         );
     }
-    if !enable {
+    let Some(exec_line) = exec_line else {
         if target.exists() {
             fs::remove_file(target)?;
             fs::File::open(directory)?.sync_all()?;
         }
         return Ok(());
-    }
+    };
     fs::create_dir_all(directory)?;
-    ensure!(
-        executable.is_absolute() && executable.is_file(),
-        "Не найден исполняемый файл приложения"
-    );
-    let text = format!("[Desktop Entry]\nType=Application\nName=Downloads Triage\nName[ru]=Загрузки на разбор\nExec=/usr/bin/env -- {} --background\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n", executable_argument(executable)?);
+    let text = format!("[Desktop Entry]\nType=Application\nName=Sortbox\nName[ru]=Sortbox\nExec={exec_line}\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n");
     if fs::read(&target).is_ok_and(|existing| existing == text.as_bytes()) {
         return Ok(());
     }
@@ -109,6 +134,18 @@ mod tests {
         .unwrap();
         assert!(set(&directory, &executable, true).is_err());
         assert!(set(&directory, &executable, false).is_err());
+    }
+    #[test]
+    fn writes_flatpak_autostart_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("autostart");
+        set_flatpak(&directory, "net.skyarse.DownloadsTriage", true).unwrap();
+        let entry =
+            fs::read_to_string(directory.join("net.skyarse.DownloadsTriage.desktop")).unwrap();
+        assert!(entry.contains("Exec=flatpak run net.skyarse.DownloadsTriage --background\n"));
+        assert!(set_flatpak(&directory, "bad id", true).is_err());
+        set_flatpak(&directory, "net.skyarse.DownloadsTriage", false).unwrap();
+        assert!(!enabled(&directory));
     }
     #[test]
     fn escapes_desktop_exec_field_and_rejects_newlines() {

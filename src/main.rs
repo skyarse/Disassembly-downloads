@@ -44,7 +44,7 @@ fn main() {
             return;
         }
     }
-    if std::env::var_os("APPIMAGE").is_some() {
+    if std::env::var_os("APPIMAGE").is_some() || std::path::Path::new("/.flatpak-info").is_file() {
         std::env::set_var("QT_QUICK_CONTROLS_STYLE", "Basic");
     }
     let version = option_env!("DOWNLOADS_TRIAGE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));

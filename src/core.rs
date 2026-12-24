@@ -859,16 +859,21 @@ impl Engine {
         let lang = crate::i18n::resolve_language(&engine.config.language);
         engine.config.autostart = crate::autostart::enabled(&autostart_dir);
         if engine.config.autostart {
-            if let Ok(executable) = crate::browser_bridge::executable() {
-                if let Err(error) = crate::autostart::set(&autostart_dir, &executable, true) {
-                    let warning = crate::i18n::format(
-                        lang,
-                        "err.startup_autostart",
-                        &[("error", format!("{error:#}"))],
-                    );
-                    eprintln!("{warning}");
-                    engine.startup_warning = Some(warning);
-                }
+            let autostart_result = if let Some(app_id) = crate::browser_bridge::flatpak_app_id() {
+                crate::autostart::set_flatpak(&autostart_dir, &app_id, true)
+            } else if let Ok(executable) = crate::browser_bridge::executable() {
+                crate::autostart::set(&autostart_dir, &executable, true)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = autostart_result {
+                let warning = crate::i18n::format(
+                    lang,
+                    "err.startup_autostart",
+                    &[("error", format!("{error:#}"))],
+                );
+                eprintln!("{warning}");
+                engine.startup_warning = Some(warning);
             }
         }
         if download_origin::enabled() {
@@ -958,6 +963,14 @@ impl Engine {
         Ok(())
     }
     fn autostart_directory(&self) -> Result<PathBuf> {
+        if crate::browser_bridge::flatpak_app_id().is_some() {
+            let default_cfg = dirs::config_dir().map(|dir| dir.join("downloads-triage"));
+            if default_cfg.as_deref() == self.config_path.parent() {
+                if let Some(host) = crate::browser_bridge::host_config_dir() {
+                    return Ok(host.join("autostart"));
+                }
+            }
+        }
         Ok(self
             .config_path
             .parent()
@@ -1772,7 +1785,7 @@ impl Engine {
         }
         let lang = crate::i18n::resolve_language(&self.config.language);
         let title = crate::i18n::text(lang, "app.name");
-        let _ = host_command("notify-send")
+        if host_command("notify-send")
             .args([
                 "--app-name",
                 &title,
@@ -1784,7 +1797,36 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+            .is_err()
+        {
+            let quote = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+            let title_arg = quote(&title);
+            let body_arg = quote(body);
+            let _ = host_command("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.Notifications",
+                    "--object-path",
+                    "/org/freedesktop/Notifications",
+                    "--method",
+                    "org.freedesktop.Notifications.Notify",
+                    &title_arg,
+                    "0",
+                    "'folder-download'",
+                    &title_arg,
+                    &body_arg,
+                    "[]",
+                    "{}",
+                    "-1",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
     }
     fn tick_at(&mut self, now: Instant) -> Result<()> {
         if self.first_run {
@@ -2142,14 +2184,26 @@ impl Engine {
                 let enabled = request["enabled"]
                     .as_bool()
                     .context("Missing autostart flag")?;
-                let executable = crate::browser_bridge::executable()?;
                 let directory = self.autostart_directory()?;
                 let previous = self.config.autostart;
-                crate::autostart::set(&directory, &executable, enabled)?;
+                let flatpak_id = crate::browser_bridge::flatpak_app_id();
+                if let Some(app_id) = flatpak_id.as_deref() {
+                    crate::autostart::set_flatpak(&directory, app_id, enabled)?;
+                } else {
+                    let executable = crate::browser_bridge::executable()?;
+                    crate::autostart::set(&directory, &executable, enabled)?;
+                }
                 let mut config = self.config.clone();
                 config.autostart = enabled;
                 if let Err(error) = self.persist(config) {
-                    crate::autostart::set(&directory, &executable, previous).context(format!(
+                    let restore = if let Some(app_id) = flatpak_id.as_deref() {
+                        crate::autostart::set_flatpak(&directory, app_id, previous)
+                    } else {
+                        crate::browser_bridge::executable().and_then(|executable| {
+                            crate::autostart::set(&directory, &executable, previous)
+                        })
+                    };
+                    restore.context(format!(
                         "Настройки не сохранены: {error:#}; не удалось восстановить автозапуск"
                     ))?;
                     return Err(error);

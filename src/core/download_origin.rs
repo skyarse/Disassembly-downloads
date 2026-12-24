@@ -910,7 +910,7 @@ pub(crate) fn open(path: &Path, as_page: bool) -> Result<()> {
 }
 
 fn menu() -> Result<PathBuf> {
-    Ok(dirs::data_local_dir()
+    Ok(crate::browser_bridge::host_data_local_dir()
         .context("Не найдена папка данных")?
         .join("kio/servicemenus")
         .join(MENU_NAME))
@@ -928,11 +928,15 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn set_enabled(enable: bool) -> Result<()> {
     let path = menu()?;
     if enable {
-        let executable = crate::browser_bridge::executable()?;
         ensure!(
             !crate::browser_bridge::path_exists(&path)? || managed(&path),
             "Существующая запись Dolphin создана другим приложением"
         );
+        if let Some(app_id) = crate::browser_bridge::flatpak_app_id() {
+            crate::browser_bridge::install_flatpak(&app_id)?;
+            return write_flatpak_menu(&path, &app_id);
+        }
+        let executable = crate::browser_bridge::executable()?;
         ensure!(
             executable.is_absolute() && executable.is_file(),
             "Не найден исполняемый файл приложения"
@@ -955,12 +959,11 @@ fn remove_menu(target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_menu(target: &Path, executable: &Path) -> Result<()> {
+fn write_menu_with_command(target: &Path, command_prefix: &str) -> Result<()> {
     ensure!(
         !crate::browser_bridge::path_exists(target)? || managed(target),
         "Существующая запись Dolphin создана другим приложением"
     );
-    let executable = crate::autostart::executable_argument(executable)?;
     let text = format!(
         r#"[Desktop Entry]
 Type=Service
@@ -974,16 +977,29 @@ Actions=OpenDownloadPage;OpenDownloadFileURL;
 Name=Open Download Page
 Name[ru]=Открыть страницу загрузки
 Icon=internet-web-browser
-Exec=/usr/bin/env -- {executable} --open-download-page %f
+Exec={command_prefix} --open-download-page %f
 
 [Desktop Action OpenDownloadFileURL]
 Name=Open File Download Link
 Name[ru]=Открыть ссылку на файл
 Icon=insert-link
-Exec=/usr/bin/env -- {executable} --open-download-file-url %f
+Exec={command_prefix} --open-download-file-url %f
 "#
     );
     crate::browser_bridge::refresh_file(target, text.as_bytes(), 0o700)
+}
+
+fn write_menu(target: &Path, executable: &Path) -> Result<()> {
+    let executable = crate::autostart::executable_argument(executable)?;
+    write_menu_with_command(target, &format!("/usr/bin/env -- {executable}"))
+}
+
+fn write_flatpak_menu(target: &Path, app_id: &str) -> Result<()> {
+    ensure!(
+        crate::browser_bridge::is_valid_flatpak_id(app_id),
+        "Недопустимый ID Flatpak"
+    );
+    write_menu_with_command(target, &format!("flatpak run {app_id}"))
 }
 
 #[cfg(test)]
@@ -1044,6 +1060,19 @@ mod tests {
         assert!(!desktop.exists());
         fs::write(&desktop, "user data").unwrap();
         assert!(write_menu(&desktop, &application).is_err());
+    }
+
+    #[test]
+    fn flatpak_service_menu_uses_flatpak_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let desktop = directory.path().join(MENU_NAME);
+        write_flatpak_menu(&desktop, "net.skyarse.DownloadsTriage").unwrap();
+        let content = fs::read_to_string(&desktop).unwrap();
+        let page_exec = "Exec=flatpak run net.skyarse.DownloadsTriage --open-download-page %f";
+        let file_exec = "Exec=flatpak run net.skyarse.DownloadsTriage --open-download-file-url %f";
+        assert!(content.contains(page_exec));
+        assert!(content.contains(file_exec));
+        assert!(write_flatpak_menu(&desktop, "invalid id").is_err());
     }
 
     #[test]

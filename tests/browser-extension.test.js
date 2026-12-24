@@ -342,7 +342,7 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         {
             globalName: "browser",
             locale: "en-US",
-            title: "Downloads Triage",
+            title: "Sortbox",
             pageHeading: "From this page",
             recentHeading: "Recent downloads",
             show: "In Dolphin",
@@ -350,7 +350,7 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         {
             globalName: "chrome",
             locale: "ru-RU",
-            title: "Загрузки на разбор",
+            title: "Sortbox",
             pageHeading: "С этой страницы",
             recentHeading: "Недавние загрузки",
             show: "В Dolphin",
@@ -462,11 +462,11 @@ test("popup uses browser history for legacy paths and separates host failures", 
         { filename: "/mnt/private/file.zip", url: direct, incognito: true },
         { filename: "/mnt/unrelated/file.zip", url: "https://other.test/file.zip" },
     ]);
-    assert.equal(ui.summary.textContent, "Downloads Triage");
+    assert.equal(ui.summary.textContent, "Sortbox");
     assert.equal(ui.files.children[0].children[0].children[0].textContent, "file.zip");
 
     const failed = await openPopup(page, async () => { throw new Error("host missing"); });
-    assert.equal(failed.summary.textContent, "Could not reach Downloads Triage");
+    assert.equal(failed.summary.textContent, "Could not reach Sortbox");
     assert.equal(failed.files.children.length, 0);
     assert.match(failed.message.textContent, /host missing/);
 

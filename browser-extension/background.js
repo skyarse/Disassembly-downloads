@@ -35,14 +35,14 @@ const RU_ORDINALS = {
 const ROMAN = { II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
 const messages = {
     en: {
-        title: "Downloads Triage",
+        title: "Sortbox",
         notSaved: "Download source was not saved.",
-        enableIntegration: "Enable browser integration in Downloads Triage settings.",
+        enableIntegration: "Enable browser integration in Sortbox settings.",
     },
     ru: {
-        title: "Загрузки на разбор",
+        title: "Sortbox",
         notSaved: "Источник загрузки не сохранён.",
-        enableIntegration: "Включите интеграцию в настройках «Загрузок на разбор».",
+        enableIntegration: "Включите интеграцию в настройках Sortbox.",
     },
 };
 

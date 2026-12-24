@@ -1,6 +1,6 @@
 {
   "extName": {
-    "message": "Downloads Triage"
+    "message": "Sortbox"
   },
   "extDescription": {
     "message": "Records completed download paths and URLs locally for opening sources from Dolphin and finding downloaded files from the active page."
