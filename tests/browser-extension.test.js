@@ -614,18 +614,27 @@ test("animevost content script parses Cyrillic episodes, unicode escapes, season
         assert.equal(checked[0].title, expectedTitle);
     }
 
-    // Iframe (frame5.php) sends playId + 720p download link numeric IDs
+    // Iframe (frame5.php) sends playId + 720p download link numeric IDs, plus WebTorrent blob/download attributes
     const frameSent = [];
+    let frameClick = null;
     runInNewContext(animevost, {
         top: {},
         self: {},
         browser: { runtime: { sendMessage: msg => frameSent.push(msg) } },
         document: {
             body: null,
-            addEventListener() {},
+            addEventListener(type, fn) {
+                if (type === "click") frameClick = fn;
+            },
             querySelectorAll: sel => sel.includes("a[href]")
-                ? [makeEl("720p (HD)", { href: "https://hd.vost.pw/_999888777.mp4" })]
-                : [],
+                ? [
+                    makeEl("С сервера", { href: "https://hd.miskuzi.link/720/999888777.mp4?d=1" }),
+                    makeEl("Сохранить", {
+                        href: "blob:https://v14.vost.pw/12345678-90ab-cdef-1234-567890abcdef",
+                        download: "_720_888777666.mp4",
+                    }),
+                ]
+                : (sel === "script:not([src])" ? [makeEl("var ID = 133337474;")] : []),
         },
         location: { href: "https://v14.vost.pw/frame5.php?play=133337474" },
         setTimeout: () => {},
@@ -633,7 +642,22 @@ test("animevost content script parses Cyrillic episodes, unicode escapes, season
     assert.equal(frameSent.length, 1);
     assert.equal(frameSent[0].type, "frame_media");
     assert.equal(frameSent[0].playId, "133337474");
-    assert.deepEqual(JSON.parse(JSON.stringify(frameSent[0].downloadIds)), ["999888777"]);
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(frameSent[0].downloadIds)),
+        ["999888777", "888777666", "133337474"],
+    );
+    // Clicking a WebTorrent blob link extracts the download filename ID, never UUID digits
+    frameClick({
+        target: {
+            closest: () => makeEl("Сохранить", {
+                href: "blob:https://v14.vost.pw/98765432-10ab-cdef-1234-567890abcdef",
+                download: "777666555.mp4",
+            }),
+        },
+    });
+    assert.equal(frameSent.length, 2);
+    assert.equal(frameSent[1].downloadIds[0], "777666555");
+    assert.ok(!frameSent[1].downloadIds.includes("98765432"));
 });
 
 test("background maps frame5 HD download IDs to Russian season/episode format and supports Chrome MV3 sendResponse", async () => {
@@ -734,6 +758,72 @@ test("background maps frame5 HD download IDs to Russian season/episode format an
     await s4Run.onCreated({ id: 7, incognito: false });
     await s4Run.handler({ id: 7, state: { current: "complete" } });
     assert.equal(s4Sent[0].title, "Вечная воля — 4 сезон 01 серия");
+
+    // Quality-prefixed filename (_720_...) and WebTorrent blob: download match the owning tab even after tab switch
+    const p2pSent = [];
+    const ownerTab = "https://v14.vost.pw/tip/tv/3934-knight.html";
+    const otherTab = "https://v14.vost.pw/tip/tv/4048-witch.html";
+    const p2pRun = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/_720_822595566.mp4",
+        url: "blob:https://v14.vost.pw/00000000-1111-2222-3333-444444444444",
+        referrer: "",
+        fileSize: 302448871,
+    }, async (_, payload) => {
+        p2pSent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, [
+        { url: ownerTab, title: "Рыцарь", active: false, lastAccessed: 100 },
+        { url: otherTab, title: "Ведьма", active: true, lastAccessed: 900 },
+    ]);
+    await new Promise(resolve => p2pRun.onMessage({
+        type: "page_meta",
+        url: ownerTab,
+        title: "Рыцарь",
+        season: 1,
+        episode: "26 серия",
+        episodesById: { "822595566": "26 серия" },
+    }, { tab: { url: ownerTab, incognito: false } }, resolve));
+    await new Promise(resolve => p2pRun.onMessage({
+        type: "page_meta",
+        url: otherTab,
+        title: "Ведьма",
+        season: 1,
+        episode: "12 серия",
+        episodesById: { "1072173240": "12 серия" },
+    }, { tab: { url: otherTab, incognito: false } }, resolve));
+    await p2pRun.onCreated({ id: 7, incognito: false });
+    await p2pRun.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(p2pSent[0].page, ownerTab);
+    assert.equal(p2pSent[0].title, "Рыцарь — 1 сезон 26 серия");
+
+    // Server fallback ("С сервера") with embedded referrer and _720_ filename also matches the owning tab
+    const srvSent = [];
+    const srvRun = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/_720_1301427092.mp4",
+        url: "https://cdn.example/720/1301427092.mp4?d=1",
+        referrer: "https://v14.vost.pw/frame5.php?play=1301427092",
+        fileSize: 303006330,
+    }, async (_, payload) => {
+        srvSent.push(JSON.parse(JSON.stringify(payload)));
+        return { ok: true };
+    }, [
+        { url: ownerTab, title: "Рыцарь", active: false, lastAccessed: 100 },
+        { url: otherTab, title: "Ведьма", active: true, lastAccessed: 900 },
+    ]);
+    await new Promise(resolve => srvRun.onMessage({
+        type: "page_meta",
+        url: ownerTab,
+        title: "Рыцарь",
+        season: 1,
+        episode: "26 серия",
+        episodesById: { "1301427092": "26 серия" },
+    }, { tab: { url: ownerTab, incognito: false } }, resolve));
+    await srvRun.onCreated({ id: 7, incognito: false });
+    await srvRun.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(srvSent[0].page, ownerTab);
+    assert.equal(srvSent[0].title, "Рыцарь — 1 сезон 26 серия");
 });
 
 test("background keeps closed-tab specific referrer, avoids episode on images, and handles fast completion race", async () => {
