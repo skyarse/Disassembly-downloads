@@ -8,9 +8,17 @@ Local desktop application for reviewing and sorting downloaded files on Fedora K
 
 ## Quick Start
 
-### Flatpak
+### Flatpak (Skyarse Apps)
 
-Download `Downloads-Triage-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in [GitHub Actions](https://github.com/skyarse/Disassembly-downloads/actions)):
+Recommended for automatic updates in Discover. Open [Disassembly-downloads.flatpakref](https://skyarse.github.io/flatpak-repo/Disassembly-downloads.flatpakref) (or add the [Skyarse Apps](https://skyarse.github.io/flatpak-repo/) repository) in Discover, or install from the terminal:
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --user --if-not-exists skyarse https://skyarse.github.io/flatpak-repo/Skyarse.flatpakrepo
+flatpak install --user skyarse net.skyarse.DownloadsTriage//stable
+```
+
+Alternatively, download the standalone `Downloads-Triage-<version>-x86_64.flatpak` bundle and `SHA256SUMS` from [GitHub Releases](https://github.com/skyarse/Disassembly-downloads/releases/latest) (or test builds from `dev` in [GitHub Actions](https://github.com/skyarse/Disassembly-downloads/actions)):
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
