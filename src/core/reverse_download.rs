@@ -102,19 +102,42 @@ fn read_origin_row(row: &rusqlite::Row<'_>) -> Result<Origin> {
     })
 }
 
+fn animevost_mirror_path(url: &str) -> Option<String> {
+    let parsed = QUrl::from(url);
+    let host = parsed.host_or_default().to_string().to_ascii_lowercase();
+    let is_mirror = host == "animevost.org"
+        || host.ends_with(".animevost.org")
+        || host == "vost.pw"
+        || host.ends_with(".vost.pw");
+    if !is_mirror {
+        return None;
+    }
+    let path = parsed.path().to_string();
+    path.starts_with("/tip/").then_some(path)
+}
+
 fn origins(db: &Connection, page: &str) -> Result<Vec<Origin>> {
     let canonical_page = download_origin::page_url(page);
+    let mirror_path = animevost_mirror_path(&canonical_page);
     let mut query = db.prepare(
         "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
-         WHERE (o.page=?1 OR o.page=?2)
+         WHERE (o.page=?1 OR o.page=?2 OR (?3 != '' AND instr(o.page, ?3) > 0))
            AND NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
          ORDER BY o.rowid DESC LIMIT 200",
     )?;
-    let mut rows = query.query(params![page, canonical_page])?;
+    let needle = mirror_path.as_deref().unwrap_or("");
+    let mut rows = query.query(params![page, canonical_page, needle])?;
     let mut origins = Vec::new();
     while let Some(row) = rows.next()? {
-        origins.push(read_origin_row(row)?);
+        let origin = read_origin_row(row)?;
+        let exact = origin.page == page || origin.page == canonical_page;
+        let mirror_match = mirror_path.as_deref().is_some_and(|expected| {
+            animevost_mirror_path(&origin.page).as_deref() == Some(expected)
+        });
+        if exact || mirror_match {
+            origins.push(origin);
+        }
     }
     Ok(origins)
 }
@@ -542,22 +565,45 @@ pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn show(_page: &str, id: i64) -> Result<bool> {
+pub(crate) fn open_with_default_app(path: &Path) -> Result<()> {
+    let lang = crate::i18n::configured_language();
+    host_command("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+    Ok(())
+}
+
+fn resolve_available_path(id: i64) -> Result<Option<PathBuf>> {
     require_enabled()?;
     let db = download_origin::database()?;
     let history = history()?;
     let Some(origin) = origin_by_id(&db, id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let located = locate_origins(&db, history.as_ref(), vec![origin], &[])?;
-    let Some(path) = located
+    Ok(located
         .into_iter()
         .find(|file| file.id == id && file.available)
-        .and_then(|file| file.path)
-    else {
+        .and_then(|file| file.path))
+}
+
+pub(crate) fn show(_page: &str, id: i64) -> Result<bool> {
+    let Some(path) = resolve_available_path(id)? else {
         return Ok(false);
     };
     reveal_in_file_manager(&path)?;
+    Ok(true)
+}
+
+pub(crate) fn open(_page: &str, id: i64) -> Result<bool> {
+    let Some(path) = resolve_available_path(id)? else {
+        return Ok(false);
+    };
+    open_with_default_app(&path)?;
     Ok(true)
 }
 
@@ -830,5 +876,46 @@ mod tests {
         restore_hidden_in(&db).unwrap();
         assert_eq!(hidden_count(&db, Some(&history)).unwrap(), 0);
         assert_eq!(recent_available(&db, Some(&history), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn animevost_mirrors_match_across_domains_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("episode-11.mp4");
+        fs::write(&file, b"animevost payload").unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let id = add(
+            &db,
+            &file,
+            "https://v14.vost.pw/tip/tv/4048-demo.html",
+            "https://cdn.vost.pw/episode-11.mp4",
+            true,
+        );
+
+        let via_new_mirror = locate(
+            &db,
+            None,
+            "https://v15.vost.pw/tip/tv/4048-demo.html#player",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(via_new_mirror.len(), 1);
+        assert_eq!(via_new_mirror[0].id, id);
+        assert!(via_new_mirror[0].available);
+
+        let via_main_domain = locate(
+            &db,
+            None,
+            "https://animevost.org/tip/tv/4048-demo.html",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(via_main_domain.len(), 1);
+        assert_eq!(via_main_domain[0].id, id);
+
+        let via_other_domain =
+            locate(&db, None, "https://example.test/tip/tv/4048-demo.html", &[]).unwrap();
+        assert!(via_other_domain.is_empty());
     }
 }

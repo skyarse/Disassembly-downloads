@@ -71,6 +71,11 @@ enum Query {
         page: String,
         id: i64,
     },
+    OpenDownload {
+        #[serde(default)]
+        page: String,
+        id: i64,
+    },
     ForgetDownload {
         id: i64,
     },
@@ -655,6 +660,9 @@ fn handle(request: Request) -> Result<Value> {
         Request::Query(Query::ShowDownload { page, id }) => {
             Ok(json!({"ok": true, "available": reverse_download::show(&page, id)?}))
         }
+        Request::Query(Query::OpenDownload { page, id }) => {
+            Ok(json!({"ok": true, "available": reverse_download::open(&page, id)?}))
+        }
         Request::Query(Query::ForgetDownload { id }) => {
             reverse_download::forget(id)?;
             Ok(json!({"ok": true}))
@@ -686,6 +694,16 @@ mod tests {
         assert_eq!(message.size, Some(42));
         assert!(read_message((MAX_MESSAGE_SIZE as u32 + 1).to_ne_bytes().as_slice()).is_err());
         assert!(read_message(&frame[..frame.len() - 1]).is_err());
+
+        let open = br#"{"action":"open_download","page":"https://test.example/p","id":42}"#;
+        let mut buf = (open.len() as u32).to_ne_bytes().to_vec();
+        buf.extend_from_slice(open);
+        let Request::Query(Query::OpenDownload { page, id }) = read_message(&buf[..]).unwrap()
+        else {
+            panic!("expected an open_download query");
+        };
+        assert_eq!(page, "https://test.example/p");
+        assert_eq!(id, 42);
     }
 
     #[test]
