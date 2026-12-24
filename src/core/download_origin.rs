@@ -1186,11 +1186,11 @@ mod tests {
         assert_eq!(
             numeric_renamed_filename(
                 Path::new("/tmp/_1080p_822595566 (2).mp4"),
-                "Аниме без номера серии",
+                "Аниме без номера",
                 &[],
             )
             .unwrap(),
-            "Аниме без номера серии [822595566].mp4"
+            "Аниме без номера [822595566].mp4"
         );
         assert_eq!(
             numeric_renamed_filename(
