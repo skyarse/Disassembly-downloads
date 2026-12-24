@@ -425,12 +425,13 @@ ApplicationWindow {
             contentItem: ListView {
                 id: optionsList
                 clip: true
-                implicitHeight: contentHeight
+                implicitHeight: Math.max(contentHeight, control.count * 38)
                 model: control.popup.visible ? control.delegateModel : null
                 currentIndex: control.highlightedIndex
                 ScrollBar.vertical: ScrollBar {
                     id: optionsBar
-                    policy: optionsList.contentHeight > optionsList.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                    visible: optionsList.contentHeight > optionsList.height + 1
+                    policy: visible ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
                 }
             }
         }
@@ -1520,7 +1521,8 @@ ApplicationWindow {
                     let list = ruleCategory.popup.contentItem
                     let bar = list.ScrollBar.vertical
                     if (ruleCategory.count !== expectedCategories || bar.visible !== longCategories) {
-                        console.error("UI_SMOKE_FAILED category_scrollbar"); Qt.quit(); return
+                        console.error("UI_SMOKE_FAILED category_scrollbar count=" + ruleCategory.count + " expected=" + expectedCategories + " barVisible=" + bar.visible + " contentH=" + list.contentHeight + " listH=" + list.height + " popupH=" + ruleCategory.popup.height)
+                        Qt.quit(); return
                     }
                     if (longCategories) bar.position = 1 - bar.size
                     list.forceLayout()
