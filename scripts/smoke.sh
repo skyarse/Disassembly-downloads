@@ -13,6 +13,7 @@ cleanup() {
     rm -rf "$smoke_root"
 }
 trap cleanup EXIT
+export FLATPAK_USER_DIR="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}"
 export XDG_CONFIG_HOME="$smoke_root/config"
 export XDG_DATA_HOME="$smoke_root/data"
 export XDG_RUNTIME_DIR="$smoke_root/runtime"
