@@ -180,22 +180,39 @@
 
     function collectFrameDownloadIds() {
         const ids = new Set();
+        const qualityPrefix = "(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?";
+        const urlRe = new RegExp(
+            `\\/[_-]?${qualityPrefix}(\\d{5,})(?:\\.(?:mp4|mkv|webm|avi|m3u8)|[?#]|$)`,
+            "gi"
+        );
+        const fileRe = new RegExp(
+            `^[_-]?${qualityPrefix}(\\d{5,})(?:\\s*\\(\\d+\\))?(?:\\.(?:mp4|mkv|webm|avi|m3u8))?$`,
+            "i"
+        );
         const addFrom = value => {
             const text = String(value || "");
-            const re = /\/[_-]?(\d{5,})(?:\.(?:mp4|mkv|webm|avi|m3u8)|[?#]|$)/gi;
+            urlRe.lastIndex = 0;
             let m;
-            while ((m = re.exec(text)) !== null) {
+            while ((m = urlRe.exec(text)) !== null) {
                 ids.add(m[1]);
             }
         };
-        for (const el of document.querySelectorAll("a[href], source[src], video[src]")) {
+        const addFilename = value => {
+            const base = String(value || "").split("/").pop() || "";
+            const m = base.match(fileRe);
+            if (m) ids.add(m[1]);
+        };
+        for (const el of document.querySelectorAll("a[href], a[download], source[src], video[src]")) {
             addFrom(el.getAttribute?.("href") || el.getAttribute?.("src") || "");
+            addFilename(el.getAttribute?.("download") || "");
         }
         for (const script of document.querySelectorAll("script:not([src])")) {
             const text = script.textContent || "";
-            if (text.includes(".mp4") || text.includes("720") || text.includes("480")) {
+            if (text.includes(".mp4") || text.includes("720") || text.includes("480") || text.includes("WEBSEEDS")) {
                 addFrom(text);
             }
+            const idMatch = text.match(/\bID\s*=\s*["']?(\d{5,})["']?/);
+            if (idMatch) ids.add(idMatch[1]);
         }
         return [...ids].slice(0, 40);
     }
@@ -304,7 +321,11 @@
     document.addEventListener("click", event => {
         if (!isTopFrame) {
             const link = event.target?.closest?.("a[href]");
-            const id = link ? extractNumericId(link.getAttribute?.("href") || "") : "";
+            const href = link?.getAttribute?.("href") || "";
+            const downloadName = link?.getAttribute?.("download") || "";
+            const id = /^blob:/i.test(href)
+                ? extractNumericId(downloadName)
+                : (extractNumericId(href) || extractNumericId(downloadName));
             reportFrame(id);
             return;
         }
@@ -331,7 +352,7 @@
             childList: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ["src", "class", "style"],
+            attributeFilter: ["src", "href", "download", "class", "style"],
         });
     }
 

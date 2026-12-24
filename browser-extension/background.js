@@ -460,16 +460,30 @@ function extractDownloadVideoId(item) {
     }
     if (typeof item?.filename === "string") {
         const base = item.filename.split("/").pop() || "";
-        const match = base.match(/^[_-]?(\d{5,})(?:\s*\(\d+\))?(?:\.[^.]+)?$/);
+        const match = base.match(
+            /^[_-]?(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?(\d{5,})(?:\s*\(\d+\))?(?:\.[^.]+)?$/i
+        );
         if (match) return match[1];
     }
     for (const candidate of [item?.url, item?.finalUrl]) {
         if (typeof candidate === "string") {
-            const match = candidate.match(/\/[_-]?(\d{5,})(?:\.[a-z0-9]+)?(?:[?#]|$)/i);
+            const match = candidate.match(
+                /\/[_-]?(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?(\d{5,})(?:\.[a-z0-9]+)?(?:[?#]|$)/i
+            );
             if (match) return match[1];
         }
     }
     return "";
+}
+
+function hasSpecificPageReferrer(item) {
+    const referrer = webAddress(item?.referrer, true);
+    if (!referrer || isOriginOnly(referrer)) return false;
+    try {
+        return !isEmbeddedReferrer(new URL(referrer));
+    } catch {
+        return false;
+    }
 }
 
 async function readPageMeta(pageUrl) {
@@ -721,9 +735,15 @@ api.downloads.onChanged.addListener(async delta => {
         const currentTabs = await snapshotTabs();
         const tabs = mergeTabs(savedTabs, currentTabs);
         const file = webAddress(item.url) || webAddress(item.finalUrl);
-        let resolved = resolvePage(item, file, tabs);
-        if (!resolved || resolved === file) {
-            const videoId = extractDownloadVideoId(item);
+        const videoId = extractDownloadVideoId(item);
+        let resolved = "";
+        if (videoId && !hasSpecificPageReferrer(item)) {
+            resolved = await findPageByVideoId(videoId, tabs);
+        }
+        if (!resolved) {
+            resolved = resolvePage(item, file, tabs);
+        }
+        if ((!resolved || resolved === file) && videoId) {
             const metaPage = await findPageByVideoId(videoId, tabs);
             if (metaPage) resolved = metaPage;
         }
