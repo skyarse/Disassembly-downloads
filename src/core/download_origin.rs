@@ -212,6 +212,29 @@ fn clean_stored_title(raw: &str) -> String {
         .collect()
 }
 
+fn is_quality_prefix(prefix: &str) -> bool {
+    let lower = prefix.to_ascii_lowercase();
+    if matches!(lower.as_str(), "sd" | "hd" | "fhd" | "uhd") {
+        return true;
+    }
+    let digits = lower.strip_suffix('p').unwrap_or(&lower);
+    matches!(
+        digits,
+        "240" | "360" | "480" | "540" | "720" | "1080" | "1440" | "2160"
+    )
+}
+
+fn strip_quality_prefix(value: &str) -> &str {
+    let Some(sep) = value.find(['_', '-']) else {
+        return value;
+    };
+    if is_quality_prefix(&value[..sep]) {
+        value[sep + 1..].trim_start_matches(['_', '-'])
+    } else {
+        value
+    }
+}
+
 fn extract_numeric_id(stem: &str) -> Option<String> {
     let trimmed = stem.trim();
     let without_copy = if let Some(prefix) = trimmed.strip_suffix(')') {
@@ -227,7 +250,8 @@ fn extract_numeric_id(stem: &str) -> Option<String> {
     } else {
         trimmed
     };
-    let digits = without_copy.trim_start_matches(['_', '-']);
+    let trimmed_prefix = without_copy.trim_start_matches(['_', '-']);
+    let digits = strip_quality_prefix(trimmed_prefix);
     (digits.len() >= 5 && digits.chars().all(|ch| ch.is_ascii_digit())).then(|| digits.to_owned())
 }
 
@@ -1149,6 +1173,41 @@ mod tests {
             )
             .unwrap(),
             "Вечная воля — 4 сезон 01 серия.mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_720_1301427092.mp4"),
+                "Изгнанный рыцарь — 1 сезон 26 серия",
+                &[],
+            )
+            .unwrap(),
+            "Изгнанный рыцарь — 1 сезон 26 серия.mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_1080p_822595566 (2).mp4"),
+                "Аниме без номера серии",
+                &[],
+            )
+            .unwrap(),
+            "Аниме без номера серии [822595566].mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_hd_822595566.mp4"),
+                "Аниме — 1 сезон 02 серия",
+                &[],
+            )
+            .unwrap(),
+            "Аниме — 1 сезон 02 серия.mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(Path::new("/tmp/_720_movie.mp4"), "Some Movie", &[]),
+            None
+        );
+        assert_eq!(
+            numeric_renamed_filename(Path::new("/tmp/2026_123456.mp4"), "Date Video", &[]),
+            None
         );
     }
 
