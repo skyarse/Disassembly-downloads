@@ -914,13 +914,8 @@ mod tests {
         assert_eq!(via_main_domain.len(), 1);
         assert_eq!(via_main_domain[0].id, id);
 
-        let via_other_domain = locate(
-            &db,
-            None,
-            "https://example.test/tip/tv/4048-demo.html",
-            &[],
-        )
-        .unwrap();
+        let via_other_domain =
+            locate(&db, None, "https://example.test/tip/tv/4048-demo.html", &[]).unwrap();
         assert!(via_other_domain.is_empty());
     }
 }
