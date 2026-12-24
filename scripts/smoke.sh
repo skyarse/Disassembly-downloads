@@ -92,10 +92,10 @@ if [[ $# -eq 0 ]]; then
     set -- target/release/downloads-triage
 elif [[ "${1:-}" == "flatpak" && "${2:-}" == "run" ]]; then
     shift 2
-    set -- flatpak run \
-        "--env=XDG_CONFIG_HOME=$XDG_CONFIG_HOME" \
-        "--env=XDG_DATA_HOME=$XDG_DATA_HOME" \
-        "$@"
+    set -- flatpak run --command=env "$@" \
+        "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" \
+        "XDG_DATA_HOME=$XDG_DATA_HOME" \
+        downloads-triage
 fi
 mkdir -p dist
 smoke_options=()
