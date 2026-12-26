@@ -1213,11 +1213,11 @@ mod tests {
         assert_eq!(
             numeric_renamed_filename(
                 Path::new("/tmp/_133337474(2).mp4"),
-                "Аниме без номера серии",
+                "Аниме без указания номера",
                 &[],
             )
             .unwrap(),
-            "Аниме без номера серии [133337474].mp4"
+            "Аниме без указания номера [133337474].mp4"
         );
         assert_eq!(
             numeric_renamed_filename(
