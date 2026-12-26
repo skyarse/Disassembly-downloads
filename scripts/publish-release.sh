@@ -10,11 +10,17 @@ test "$(cat dist/SOURCE_COMMIT)" = "$GITHUB_SHA"
 (cd dist && sha256sum --check SHA256SUMS)
 
 tag="v$RELEASE_VERSION"
-if release=$(gh release view "$tag" --json isDraft,targetCommitish); then
-    if [[ "$(jq -r .isDraft <<<"$release")" == false ]]; then exit 0; fi
-    test "$(jq -r .targetCommitish <<<"$release")" = "$GITHUB_SHA"
-else
-    gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes
+draft_exists=false
+if release=$(gh release view "$tag" --json isDraft,targetCommitish 2>/dev/null); then
+    if [[ "$(jq -r .isDraft <<<"$release")" == false ]]; then
+        test "$(jq -r .targetCommitish <<<"$release")" = "$GITHUB_SHA"
+        exit 0
+    fi
+    if [[ "$(jq -r .targetCommitish <<<"$release")" != "$GITHUB_SHA" ]]; then
+        gh release delete "$tag" --yes
+    else
+        draft_exists=true
+    fi
 fi
 
 flatpak_bundle="dist/Downloads-Triage-${RELEASE_VERSION}-x86_64.flatpak"
@@ -32,7 +38,7 @@ assets=(
 )
 
 if [[ -n "${AMO_JWT_ISSUER:-}" && -n "${AMO_JWT_SECRET:-}" ]]; then
-    if gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'downloads-triage-firefox.xpi'; then
+    if [[ "$draft_exists" == true ]] && gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'downloads-triage-firefox.xpi'; then
         gh release download "$tag" --dir dist --clobber \
             --pattern 'downloads-triage-firefox.xpi' \
             --pattern 'updates.json'
@@ -52,6 +58,10 @@ if [[ -n "${AMO_JWT_ISSUER:-}" && -n "${AMO_JWT_SECRET:-}" ]]; then
         dist/downloads-triage-firefox.xpi
         dist/updates.json
     )
+fi
+
+if [[ "$draft_exists" == false ]]; then
+    gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes
 fi
 
 gh release upload "$tag" --clobber "${assets[@]}"

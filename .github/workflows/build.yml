@@ -57,6 +57,9 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-${{ runner.arch }}-rust-1.90-qt6-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-rust-1.90-qt6-
+      - name: Clear stale build-script outputs when Cargo.lock changed
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: rm -rf target/*/build/downloads-triage-* target/*/deps/libdownloads_triage* target/*/deps/downloads_triage*
       - name: Install Qt and build dependencies
         run: |
           # The EC2 mirror can stall on package downloads on GitHub-hosted runners.

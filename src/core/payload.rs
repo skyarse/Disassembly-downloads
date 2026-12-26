@@ -5,8 +5,99 @@ use std::{
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeEntry {
+    relative: PathBuf,
+    directory: bool,
+    stamp: Stamp,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TreeManifest {
+    entries: Vec<TreeEntry>,
+}
+
+fn collect_tree(
+    path: &Path,
+    relative: &Path,
+    device: u64,
+    entries: &mut Vec<TreeEntry>,
+) -> Result<()> {
+    ensure!(
+        relative.components().count() <= 128,
+        "Слишком глубокая вложенность папок"
+    );
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.dev() == device,
+        "Папка содержит точку монтирования"
+    );
+    ensure!(
+        metadata.is_dir() || metadata.is_file(),
+        "Комплект содержит ссылку или особый файл"
+    );
+    let directory = metadata.is_dir();
+    entries.push(TreeEntry {
+        relative: relative.to_path_buf(),
+        directory,
+        stamp: Stamp::of(&metadata),
+    });
+    if directory {
+        let mut paths = fs::read_dir(path)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.sort();
+        for child in paths {
+            collect_tree(
+                &child,
+                &relative.join(child.file_name().unwrap()),
+                device,
+                entries,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn tree_manifest(path: &Path) -> Result<TreeManifest> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_dir(), "Папка комплекта изменилась");
+    let mut entries = Vec::new();
+    collect_tree(path, Path::new(""), metadata.dev(), &mut entries)?;
+    Ok(TreeManifest { entries })
+}
+
+impl TreeManifest {
+    pub(super) fn verify(&self, path: &Path, allow_root_ctime_change: bool) -> Result<()> {
+        let current = tree_manifest(path)?;
+        ensure!(
+            current.entries.len() == self.entries.len(),
+            "Исходник изменился"
+        );
+        for (expected, actual) in self.entries.iter().zip(current.entries.iter()) {
+            let root = expected.relative.as_os_str().is_empty();
+            let stamp_matches = if root && allow_root_ctime_change {
+                actual.stamp.dev == expected.stamp.dev
+                    && actual.stamp.ino == expected.stamp.ino
+                    && actual.stamp.size == expected.stamp.size
+                    && actual.stamp.mtime == expected.stamp.mtime
+                    && actual.stamp.mtime_ns == expected.stamp.mtime_ns
+            } else {
+                actual.stamp == expected.stamp
+            };
+            ensure!(
+                actual.relative == expected.relative
+                    && actual.directory == expected.directory
+                    && stamp_matches,
+                "Исходник изменился"
+            );
+        }
+        Ok(())
+    }
+}
 
 fn record(path: &Path, relative: &Path, device: u64, digest: &mut Sha256) -> Result<()> {
     ensure!(

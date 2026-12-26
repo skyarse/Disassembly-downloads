@@ -39,7 +39,7 @@ fn handle_connection(
         return;
     }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let Ok(payload) = read_frame(&mut stream) else {
         return;
     };
@@ -59,13 +59,52 @@ fn handle_connection(
     }
 }
 
+fn reject_busy(mut stream: UnixStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let reply = json!({
+        "ok": false,
+        "message": "Sortbox is busy, please try again",
+    });
+    if let Ok(encoded) = serde_json::to_vec(&reply) {
+        let _ = write_frame(&mut stream, &encoded);
+    }
+}
+
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            return tail
+                .into_iter()
+                .rev()
+                .fold(canonical, |acc, part| acc.join(part));
+        }
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        current = parent;
+    }
+}
+
 pub fn default_socket_path() -> Option<PathBuf> {
     let data = dirs::data_local_dir()?.join("downloads-triage");
     Some(socket_path_in(&data))
 }
 
 pub fn socket_path_in(state_dir: &Path) -> PathBuf {
-    let primary = state_dir.join("daemon.sock");
+    let base_dir = if crate::browser_bridge::is_flatpak_sandbox_path(state_dir) {
+        crate::browser_bridge::host_data_local_dir()
+            .map(|dir| dir.join("downloads-triage"))
+            .unwrap_or_else(|| state_dir.to_path_buf())
+    } else {
+        state_dir.to_path_buf()
+    };
+    let primary = canonicalize_existing_prefix(&base_dir).join("daemon.sock");
     if primary.as_os_str().len() < 100 {
         return primary;
     }
@@ -202,7 +241,7 @@ impl DaemonIpc {
                         });
                 } else {
                     active.fetch_sub(1, Ordering::AcqRel);
-                    handle_connection(stream, &ui_results, &engine_commands);
+                    reject_busy(stream);
                 }
             }
         });

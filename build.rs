@@ -1,5 +1,6 @@
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 fn main() {
+    println!("cargo:rerun-if-changed=Cargo.lock");
     CxxQtBuilder::new_qml_module(
         QmlModule::new("net.skyarse.DownloadsTriage")
             .qml_file("qml/Main.qml")

@@ -22,21 +22,28 @@ run_web_ext() {
   fi
 }
 
-version="$(python3 - "$root" <<'PY'
-import json, sys, pathlib
+version="$(python3 - "$root" "${RELEASE_VERSION:-}" <<'PY'
+import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
+release_version = sys.argv[2].strip()
 ff = json.loads((root / "browser-extension/firefox.json").read_text(encoding="utf-8"))
 cr = json.loads((root / "browser-extension/chromium.json").read_text(encoding="utf-8"))
 if ff["version"] != cr["version"]:
     sys.exit(f"Extension manifest versions differ: firefox={ff['version']} chromium={cr['version']}")
-print(ff["version"])
+manifest_version = ff["version"]
+if release_version:
+    def parse(v):
+        parts = v.split(".")
+        if len(parts) != 3 or not all(p.isdigit() for p in parts):
+            sys.exit(f"Invalid version format: {v}")
+        return tuple(int(p) for p in parts)
+    if parse(release_version) < parse(manifest_version):
+        sys.exit(f"RELEASE_VERSION ({release_version}) is lower than extension version ({manifest_version})")
+    print(release_version)
+else:
+    print(manifest_version)
 PY
 )"
-
-if [[ -n "${RELEASE_VERSION:-}" && "$RELEASE_VERSION" != "$version" ]]; then
-  echo "Extension version ($version) does not match RELEASE_VERSION ($RELEASE_VERSION)" >&2
-  exit 1
-fi
 
 if [[ "$lint_only" == true ]]; then
   out="$(mktemp -d)"
@@ -63,7 +70,13 @@ shared_files=(
 )
 
 for browser in firefox chromium; do
-  cp "$root/browser-extension/${browser}.json" "$out/$browser/manifest.json"
+  python3 - "$root/browser-extension/${browser}.json" "$out/$browser/manifest.json" "$version" <<'PY'
+import json, pathlib, sys
+src, dst, version = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+doc = json.loads(src.read_text(encoding="utf-8"))
+doc["version"] = version
+dst.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
   for rel in "${shared_files[@]}"; do
     mkdir -p "$out/$browser/$(dirname "$rel")"
     cp "$root/browser-extension/$rel" "$out/$browser/$rel"
