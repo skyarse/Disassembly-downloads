@@ -512,12 +512,23 @@ impl Engine {
             "INSERT OR REPLACE INTO copies(operation,direction,temporary,holding,fingerprint) VALUES(?1,?2,?3,?4,NULL)",
             params![id, direction, bytes(&temporary), bytes(&holding)],
         )?;
+        let source_tree = if expected.directory {
+            Some(payload::tree_manifest(source)?)
+        } else {
+            None
+        };
         let staged = payload::stage(source, &temporary, expected)
             .with_context(|| format!("Не удалось подготовить копию: {}", temporary.display()))?;
         self.db.execute(
             "UPDATE copies SET fingerprint=?2 WHERE operation=?1",
             params![id, serde_json::to_string(&staged)?],
         )?;
+        if let Some(tree) = &source_tree {
+            if let Err(error) = tree.verify(source, false) {
+                let _ = payload::remove_tree(&temporary);
+                return Err(error);
+            }
+        }
         ensure!(
             Stamp::of(&fs::symlink_metadata(source)?) == expected.stamp,
             "Файл изменился во время переноса"
@@ -556,16 +567,13 @@ impl Engine {
             "Исходник изменился"
         );
         rename_noreplace(source, &holding)?;
+        let mut source_changed = false;
         let ready = (|| -> Result<()> {
-            let held_stamp = Stamp::of(&fs::symlink_metadata(&holding)?);
-            ensure!(
-                held_stamp.dev == expected.stamp.dev
-                    && held_stamp.ino == expected.stamp.ino
-                    && held_stamp.size == expected.stamp.size
-                    && held_stamp.mtime == expected.stamp.mtime
-                    && held_stamp.mtime_ns == expected.stamp.mtime_ns,
-                "Исходник изменился"
-            );
+            let source_ok = verify_source_before_removal(&holding, expected, source_tree.as_ref());
+            if let Err(error) = source_ok {
+                source_changed = true;
+                return Err(error);
+            }
             ensure!(
                 fs::metadata(destination_parent)?.dev() == device
                     && Stamp::of(&fs::symlink_metadata(destination)?) == published.stamp,
@@ -576,6 +584,17 @@ impl Engine {
         if let Err(error) = ready {
             rename_noreplace(&holding, source)
                 .with_context(|| format!("{error:#}. Исходник: {}", holding.display()))?;
+            if source_changed
+                && fs::metadata(destination_parent).is_ok_and(|meta| meta.dev() == device)
+                && fs::symlink_metadata(destination)
+                    .is_ok_and(|meta| Stamp::of(&meta) == published.stamp)
+            {
+                if expected.directory {
+                    let _ = payload::remove_tree(destination);
+                } else {
+                    let _ = fs::remove_file(destination);
+                }
+            }
             return Err(error);
         }
         let removed = if expected.directory {
@@ -783,6 +802,26 @@ impl Engine {
         }
         (trashed, None)
     }
+}
+
+fn verify_source_before_removal(
+    holding: &Path,
+    expected: &Snapshot,
+    source_tree: Option<&payload::TreeManifest>,
+) -> Result<()> {
+    let held_stamp = Stamp::of(&fs::symlink_metadata(holding)?);
+    ensure!(
+        held_stamp.dev == expected.stamp.dev
+            && held_stamp.ino == expected.stamp.ino
+            && held_stamp.size == expected.stamp.size
+            && held_stamp.mtime == expected.stamp.mtime
+            && held_stamp.mtime_ns == expected.stamp.mtime_ns,
+        "Исходник изменился"
+    );
+    if let Some(tree) = source_tree {
+        tree.verify(holding, true)?;
+    }
+    Ok(())
 }
 
 fn current_deletion_date() -> String {

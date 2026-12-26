@@ -3545,6 +3545,33 @@ mod tests {
         payload::remove_tree(&folder.join("ReadOnlyGame")).unwrap();
     }
     #[test]
+    fn directory_tree_manifest_detects_nested_file_edits_after_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("Bundle");
+        let nested = source.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("data.bin");
+        fs::write(&file, b"before").unwrap();
+
+        let manifest = payload::tree_manifest(&source).unwrap();
+        let outer_before = Stamp::of(&fs::symlink_metadata(&source).unwrap());
+        let holding = temp.path().join(".holding");
+        fs::rename(&source, &holding).unwrap();
+        assert!(manifest.verify(&holding, true).is_ok());
+
+        std::thread::sleep(Duration::from_millis(20));
+        let held_file = holding.join("sub/data.bin");
+        fs::write(&held_file, b"after!").unwrap();
+        let outer_after = Stamp::of(&fs::symlink_metadata(&holding).unwrap());
+        assert_eq!(outer_after.mtime, outer_before.mtime);
+        assert_eq!(outer_after.mtime_ns, outer_before.mtime_ns);
+        assert!(manifest.verify(&holding, true).is_err());
+
+        let updated = payload::tree_manifest(&holding).unwrap();
+        fs::write(holding.join("sub/extra.txt"), b"new").unwrap();
+        assert!(updated.verify(&holding, true).is_err());
+    }
+    #[test]
     fn failed_set_mode_restores_pause_guard_and_avoids_empty_batches() {
         let (_temp, mut engine) = fixture();
         engine.config.mode = "automatic".into();
