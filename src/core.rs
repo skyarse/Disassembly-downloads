@@ -564,6 +564,7 @@ pub struct Engine {
     state_directory: PathBuf,
     db: Connection,
     _lock: File,
+    _shared_lock: Option<File>,
     pending: HashMap<String, Pending>,
     observed: HashMap<PathBuf, (Stamp, Instant)>,
     snapshots: HashMap<PathBuf, Snapshot>,
@@ -583,6 +584,9 @@ pub struct Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self._lock);
+        if let Some(shared_lock) = &self._shared_lock {
+            let _ = FileExt::unlock(shared_lock);
+        }
     }
 }
 fn bytes(path: &Path) -> &[u8] {
@@ -720,6 +724,23 @@ pub(crate) fn host_command(program: &str) -> std::process::Command {
     }
     command
 }
+pub(crate) fn spawn_reaped(command: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("reap-child".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+pub(crate) fn gvariant_string(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\r', "")
+        .replace('\n', " ");
+    format!("'{escaped}'")
+}
 fn file_identity(volume: &str, metadata: &fs::Metadata) -> String {
     format!("{volume}:{}", metadata.ino())
 }
@@ -854,7 +875,28 @@ impl Engine {
         let state = dirs::data_local_dir()
             .context("Не найдена папка данных")?
             .join("downloads-triage");
+        let shared_lock = if crate::browser_bridge::is_flatpak_sandbox_path(&state) {
+            if let Some(host_data) = crate::browser_bridge::host_data_local_dir() {
+                let shared_dir = host_data.join("downloads-triage");
+                fs::create_dir_all(&shared_dir)?;
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(shared_dir.join("instance.lock"))?;
+                let startup_lang = crate::i18n::configured_language();
+                lock.try_lock_exclusive()
+                    .context(crate::i18n::text(startup_lang, "err.already_running"))?;
+                Some(lock)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut engine = Self::open(&config, &state)?;
+        engine._shared_lock = shared_lock;
         let autostart_dir = engine.autostart_directory()?;
         let lang = crate::i18n::resolve_language(&engine.config.language);
         engine.config.autostart = crate::autostart::enabled(&autostart_dir);
@@ -935,6 +977,7 @@ impl Engine {
             state_directory: state.canonicalize()?,
             db,
             _lock: lock,
+            _shared_lock: None,
             pending: HashMap::new(),
             observed: HashMap::new(),
             snapshots: HashMap::new(),
@@ -1785,7 +1828,8 @@ impl Engine {
         }
         let lang = crate::i18n::resolve_language(&self.config.language);
         let title = crate::i18n::text(lang, "app.name");
-        if host_command("notify-send")
+        let mut notify_cmd = host_command("notify-send");
+        notify_cmd
             .args([
                 "--app-name",
                 &title,
@@ -1796,14 +1840,12 @@ impl Engine {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_err()
-        {
-            let quote = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
-            let title_arg = quote(&title);
-            let body_arg = quote(body);
-            let _ = host_command("gdbus")
+            .stderr(Stdio::null());
+        if spawn_reaped(&mut notify_cmd).is_err() {
+            let title_arg = gvariant_string(&title);
+            let body_arg = gvariant_string(body);
+            let mut gdbus_cmd = host_command("gdbus");
+            gdbus_cmd
                 .args([
                     "call",
                     "--session",
@@ -1824,8 +1866,8 @@ impl Engine {
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            let _ = spawn_reaped(&mut gdbus_cmd);
         }
     }
     fn tick_at(&mut self, now: Instant) -> Result<()> {
@@ -2102,12 +2144,13 @@ impl Engine {
                 } else {
                     bail!("{}", crate::i18n::text(lang, "err.folder_open_failed"));
                 };
-                host_command("xdg-open")
+                let mut open_cmd = host_command("xdg-open");
+                open_cmd
                     .arg(&target)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
+                    .stderr(Stdio::null());
+                spawn_reaped(&mut open_cmd)
                     .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
             }
             "reveal_file" => {

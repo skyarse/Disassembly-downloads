@@ -34,10 +34,35 @@ fn main() {
                     .arg(&message)
                     .status();
                 if !status.is_ok_and(|status| status.success()) {
-                    let _ = core::host_command("notify-send")
-                        .arg(i18n::text(lang, "app.name"))
-                        .arg(message)
+                    let title = i18n::text(lang, "app.name");
+                    let notify = core::host_command("notify-send")
+                        .arg(&title)
+                        .arg(&message)
                         .status();
+                    if !notify.is_ok_and(|status| status.success()) {
+                        let title_arg = core::gvariant_string(&title);
+                        let body_arg = core::gvariant_string(&message);
+                        let _ = core::host_command("gdbus")
+                            .args([
+                                "call",
+                                "--session",
+                                "--dest",
+                                "org.freedesktop.Notifications",
+                                "--object-path",
+                                "/org/freedesktop/Notifications",
+                                "--method",
+                                "org.freedesktop.Notifications.Notify",
+                                &title_arg,
+                                "0",
+                                "'dialog-error'",
+                                &title_arg,
+                                &body_arg,
+                                "[]",
+                                "{}",
+                                "-1",
+                            ])
+                            .status();
+                    }
                 }
                 std::process::exit(1);
             }

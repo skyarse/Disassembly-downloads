@@ -224,21 +224,21 @@ fn is_quality_prefix(prefix: &str) -> bool {
     )
 }
 
-fn strip_quality_prefix(value: &str) -> &str {
-    let Some(sep) = value.find(['_', '-']) else {
-        return value;
-    };
-    if is_quality_prefix(&value[..sep]) {
-        value[sep + 1..].trim_start_matches(['_', '-'])
-    } else {
-        value
+fn strip_quality_prefix(mut value: &str) -> &str {
+    while let Some(sep) = value.find(['_', '-']) {
+        if is_quality_prefix(&value[..sep]) {
+            value = value[sep + 1..].trim_start_matches(['_', '-']);
+        } else {
+            break;
+        }
     }
+    value
 }
 
 fn extract_numeric_id(stem: &str) -> Option<String> {
     let trimmed = stem.trim();
     let without_copy = if let Some(prefix) = trimmed.strip_suffix(')') {
-        if let Some((base, num)) = prefix.rsplit_once(" (") {
+        if let Some((base, num)) = prefix.rsplit_once('(') {
             if !num.is_empty() && num.chars().all(|ch| ch.is_ascii_digit()) {
                 base.trim()
             } else {
@@ -1200,6 +1200,33 @@ mod tests {
             )
             .unwrap(),
             "Аниме — 1 сезон 02 серия.mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_720_822595566(1).mp4"),
+                "Аниме — 1 сезон 03 серия",
+                &[],
+            )
+            .unwrap(),
+            "Аниме — 1 сезон 03 серия.mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_133337474(2).mp4"),
+                "Аниме без номера серии",
+                &[],
+            )
+            .unwrap(),
+            "Аниме без номера серии [133337474].mp4"
+        );
+        assert_eq!(
+            numeric_renamed_filename(
+                Path::new("/tmp/_hd_720_822595566.mp4"),
+                "Аниме — 2 сезон 01 серия",
+                &[],
+            )
+            .unwrap(),
+            "Аниме — 2 сезон 01 серия.mp4"
         );
         assert_eq!(
             numeric_renamed_filename(Path::new("/tmp/_720_movie.mp4"), "Some Movie", &[]),

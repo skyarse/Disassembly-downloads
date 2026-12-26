@@ -517,6 +517,30 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
+fn launch_xdg_open(target: &Path) -> Result<()> {
+    let lang = crate::i18n::configured_language();
+    let mut command = host_command("xdg-open");
+    command
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if crate::browser_bridge::flatpak_app_id().is_some() {
+        let status = command
+            .status()
+            .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+        ensure!(
+            status.success(),
+            "{}",
+            crate::i18n::text(lang, "err.folder_open_failed")
+        );
+    } else {
+        super::spawn_reaped(&mut command)
+            .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<()> {
     let uri = file_uri(path);
     if host_command("gdbus")
@@ -540,41 +564,25 @@ pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    if host_command("dolphin")
+    let mut dolphin = host_command("dolphin");
+    dolphin
         .args(["--select", "--"])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
-    {
+        .stderr(Stdio::null());
+    if super::spawn_reaped(&mut dolphin).is_ok() {
         return Ok(());
     }
     let lang = crate::i18n::configured_language();
     let folder = path
         .parent()
         .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
-    host_command("xdg-open")
-        .arg(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
-    Ok(())
+    launch_xdg_open(folder)
 }
 
 pub(crate) fn open_with_default_app(path: &Path) -> Result<()> {
-    let lang = crate::i18n::configured_language();
-    host_command("xdg-open")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| crate::i18n::text(lang, "err.folder_open_failed"))?;
-    Ok(())
+    launch_xdg_open(path)
 }
 
 fn resolve_available_path(id: i64) -> Result<Option<PathBuf>> {

@@ -19,7 +19,7 @@ const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 const MAX_RESPONSE_SIZE: usize = 900 * 1024;
 const SOCKET_PROXY_PY: &str = r#"import socket, struct, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(10)
+s.settimeout(5)
 try:
     s.connect(sys.argv[1])
 except OSError:
@@ -28,9 +28,12 @@ hdr = sys.stdin.buffer.read(4)
 if len(hdr) < 4:
     sys.exit(1)
 n = struct.unpack("=I", hdr)[0]
+if n == 0 or n > 262144:
+    sys.exit(1)
 body = sys.stdin.buffer.read(n)
 if len(body) < n:
     sys.exit(1)
+s.settimeout(120)
 s.sendall(hdr + body)
 def rx(k):
     b = bytearray()
@@ -42,6 +45,8 @@ def rx(k):
     return bytes(b)
 rh = rx(4)
 rn = struct.unpack("=I", rh)[0]
+if rn == 0 or rn > 1048576:
+    sys.exit(1)
 sys.stdout.buffer.write(rh + rx(rn))
 sys.stdout.buffer.flush()
 "#;
@@ -125,6 +130,22 @@ pub(crate) fn host_data_local_dir() -> Option<PathBuf> {
     dirs::data_local_dir()
 }
 
+pub(crate) fn is_flatpak_sandbox_path(path: &Path) -> bool {
+    let Some(app_id) = flatpak_app_id() else {
+        return false;
+    };
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let sandbox_prefix = home.join(".var/app").join(app_id);
+    if path.starts_with(&sandbox_prefix) {
+        return true;
+    }
+    let canonical_path = crate::ipc::canonicalize_existing_prefix(path);
+    let canonical_prefix = crate::ipc::canonicalize_existing_prefix(&sandbox_prefix);
+    canonical_path.starts_with(canonical_prefix)
+}
+
 pub fn executable() -> Result<PathBuf> {
     match std::env::var_os("APPIMAGE") {
         Some(path) => Ok(PathBuf::from(path)),
@@ -133,13 +154,23 @@ pub fn executable() -> Result<PathBuf> {
 }
 
 pub fn extension_directory() -> Result<PathBuf> {
-    Ok(data_directory()?.join("browser-extensions"))
+    Ok(bridge_directory()?.join("browser-extensions"))
 }
 
 fn data_directory() -> Result<PathBuf> {
     Ok(dirs::data_local_dir()
         .context("Не найдена папка данных")?
         .join("downloads-triage"))
+}
+
+fn bridge_directory() -> Result<PathBuf> {
+    let data = data_directory()?;
+    if is_flatpak_sandbox_path(&data) {
+        if let Some(host_data) = host_data_local_dir() {
+            return Ok(host_data.join("downloads-triage"));
+        }
+    }
+    Ok(data)
 }
 
 fn browser_targets(
@@ -298,7 +329,7 @@ fn registrations(home: &Path, config: &Path, wrapper: &Path) -> Vec<(PathBuf, Va
 
 pub fn registered_browsers() -> Vec<String> {
     let (Some(home), Some(config), Ok(data)) =
-        (dirs::home_dir(), host_config_dir(), data_directory())
+        (dirs::home_dir(), host_config_dir(), bridge_directory())
     else {
         return Vec::new();
     };
@@ -341,19 +372,34 @@ fn is_owned_manifest(path: &Path) -> Result<bool> {
 pub fn install(executable: &Path) -> Result<()> {
     let home = dirs::home_dir().context("Не найдена домашняя папка")?;
     let config = host_config_dir().context("Не найдена папка настроек")?;
-    install_in(&home, &config, &data_directory()?, executable)
+    install_in(&home, &config, &bridge_directory()?, executable)
 }
 
 pub fn install_flatpak(app_id: &str) -> Result<()> {
     let home = dirs::home_dir().context("Не найдена домашняя папка")?;
     let config = host_config_dir().context("Не найдена папка настроек")?;
-    install_flatpak_in(&home, &config, &data_directory()?, app_id)
+    install_flatpak_in(&home, &config, &bridge_directory()?, app_id)
 }
 
 pub fn uninstall() -> Result<()> {
     let home = dirs::home_dir().context("Не найдена домашняя папка")?;
     let config = host_config_dir().context("Не найдена папка настроек")?;
-    uninstall_in(&home, &config, &data_directory()?)
+    let bridge = bridge_directory()?;
+    uninstall_in(&home, &config, &bridge)?;
+    if let Ok(data) = data_directory() {
+        if data != bridge {
+            let legacy_wrapper = data.join("browser-bridge");
+            if path_exists(&legacy_wrapper)?
+                && fs::symlink_metadata(&legacy_wrapper)?.is_file()
+                && fs::read_to_string(&legacy_wrapper)?
+                    .lines()
+                    .any(|line| line == WRAPPER_MARKER)
+            {
+                let _ = fs::remove_file(legacy_wrapper);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn uninstall_in(home: &Path, config: &Path, data: &Path) -> Result<()> {

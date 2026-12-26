@@ -805,7 +805,7 @@ fn current_deletion_date() -> String {
 }
 
 fn xdg_trash_fallback(path: &Path) -> Result<()> {
-    let data = dirs::data_local_dir().context("Не найдена папка данных")?;
+    let data = crate::browser_bridge::host_data_local_dir().context("Не найдена папка данных")?;
     let files_dir = data.join("Trash/files");
     let info_dir = data.join("Trash/info");
     fs::create_dir_all(&files_dir)?;
