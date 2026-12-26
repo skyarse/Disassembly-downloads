@@ -11,8 +11,8 @@ test "$(cat dist/SOURCE_COMMIT)" = "$GITHUB_SHA"
 
 tag="v$RELEASE_VERSION"
 if release=$(gh release view "$tag" --json isDraft,targetCommitish); then
-    test "$(jq -r .targetCommitish <<<"$release")" = "$GITHUB_SHA"
     if [[ "$(jq -r .isDraft <<<"$release")" == false ]]; then exit 0; fi
+    test "$(jq -r .targetCommitish <<<"$release")" = "$GITHUB_SHA"
 else
     gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --draft --generate-notes
 fi
