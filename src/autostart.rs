@@ -86,7 +86,9 @@ fn write_entry(directory: &Path, exec_line: Option<&str>) -> Result<()> {
         return Ok(());
     };
     fs::create_dir_all(directory)?;
-    let text = format!("[Desktop Entry]\nType=Application\nName=Sortbox\nName[ru]=Sortbox\nExec={exec_line}\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n");
+    let name = crate::i18n::text("en", "app.name");
+    let ru_name = crate::i18n::text("ru", "app.name");
+    let text = format!("[Desktop Entry]\nType=Application\nName={name}\nName[ru]={ru_name}\nExec={exec_line}\nIcon=net.skyarse.DownloadsTriage\nTerminal=false\n{MARKER}\n");
     if fs::read(&target).is_ok_and(|existing| existing == text.as_bytes()) {
         return Ok(());
     }
@@ -139,9 +141,18 @@ mod tests {
     fn writes_flatpak_autostart_entry() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("autostart");
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join("net.skyarse.DownloadsTriage.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Downloads Triage\nExec=flatpak run net.skyarse.DownloadsTriage --background\nX-Downloads-Triage-Managed=true\n",
+        )
+        .unwrap();
+        assert!(enabled(&directory));
         set_flatpak(&directory, "net.skyarse.DownloadsTriage", true).unwrap();
         let entry =
             fs::read_to_string(directory.join("net.skyarse.DownloadsTriage.desktop")).unwrap();
+        assert!(entry.contains("Name=SortBox\nName[ru]=SortBox\n"));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         assert!(entry.contains("Exec=flatpak run net.skyarse.DownloadsTriage --background\n"));
         assert!(set_flatpak(&directory, "bad id", true).is_err());
         set_flatpak(&directory, "net.skyarse.DownloadsTriage", false).unwrap();

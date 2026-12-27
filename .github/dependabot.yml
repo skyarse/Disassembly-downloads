@@ -30,3 +30,8 @@ updates:
           - patch
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "cxx"
+      - dependency-name: "cxx-build"
+      - dependency-name: "cxx-gen"
+      - dependency-name: "cxxbridge-*"

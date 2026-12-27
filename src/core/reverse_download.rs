@@ -4,7 +4,7 @@ use cxx_qt_lib::QUrl;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -44,6 +44,8 @@ pub(crate) struct PageDownloads {
     recent: Vec<Entry>,
     hidden_count: usize,
     legacy_urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_before: Option<i64>,
 }
 
 struct Located {
@@ -66,6 +68,8 @@ fn same_file(path: &Path, expected: &Snapshot) -> bool {
         && current.size == saved.size
         && current.mtime == saved.mtime
         && current.mtime_ns == saved.mtime_ns
+        && (current == *saved
+            || Snapshot::read(path).is_ok_and(|actual| expected.same_payload(&actual)))
 }
 
 fn history() -> Result<Option<Connection>> {
@@ -116,40 +120,24 @@ fn animevost_mirror_path(url: &str) -> Option<String> {
     path.starts_with("/tip/").then_some(path)
 }
 
-fn origins(db: &Connection, page: &str) -> Result<Vec<Origin>> {
-    let canonical_page = download_origin::page_url(page);
-    let mirror_path = animevost_mirror_path(&canonical_page);
-    let mut query = db.prepare(
-        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
-         FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
-         WHERE (o.page=?1 OR o.page=?2 OR (?3 != '' AND instr(o.page, ?3) > 0))
-           AND NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
-         ORDER BY o.rowid DESC LIMIT 200",
-    )?;
-    let needle = mirror_path.as_deref().unwrap_or("");
-    let mut rows = query.query(params![page, canonical_page, needle])?;
-    let mut origins = Vec::new();
-    while let Some(row) = rows.next()? {
-        let origin = read_origin_row(row)?;
-        let exact = origin.page == page || origin.page == canonical_page;
-        let mirror_match = mirror_path.as_deref().is_some_and(|expected| {
-            animevost_mirror_path(&origin.page).as_deref() == Some(expected)
-        });
-        if exact || mirror_match {
-            origins.push(origin);
-        }
-    }
-    Ok(origins)
-}
+const PAGE_SIZE: usize = 200;
 
-fn recent_origins(db: &Connection, limit: usize) -> Result<Vec<Origin>> {
-    let mut query = db.prepare(
+fn origin_batch(
+    db: &Connection,
+    page: &str,
+    canonical: &str,
+    mirror: &str,
+    before: i64,
+) -> Result<Vec<Origin>> {
+    let mut query = db.prepare_cached(
         "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
          FROM download_origins o LEFT JOIN download_locations l ON l.origin=o.rowid
-         WHERE NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
-         ORDER BY o.rowid DESC LIMIT ?1",
+         WHERE o.rowid<?4
+           AND (?1='' OR o.page=?1 OR o.page=?2 OR (?3 != '' AND instr(o.page, ?3) > 0))
+           AND NOT EXISTS (SELECT 1 FROM download_hidden h WHERE h.origin=o.rowid)
+         ORDER BY o.rowid DESC LIMIT ?5",
     )?;
-    let mut rows = query.query([limit as i64])?;
+    let mut rows = query.query(params![page, canonical, mirror, before, PAGE_SIZE])?;
     let mut origins = Vec::new();
     while let Some(row) = rows.next()? {
         origins.push(read_origin_row(row)?);
@@ -170,21 +158,23 @@ fn origin_by_id(db: &Connection, id: i64) -> Result<Option<Origin>> {
     }
 }
 
-fn legacy_locations(
-    history: &Connection,
-    hashes: &HashSet<&str>,
-) -> Result<Vec<(PathBuf, Snapshot)>> {
+type LegacyLocations = HashMap<String, Vec<(PathBuf, Snapshot)>>;
+
+fn legacy_locations(history: &Connection) -> Result<LegacyLocations> {
     let mut query = history.prepare(
         "SELECT CASE state WHEN 'undone' THEN source ELSE destination END,snapshot
          FROM operations WHERE state IN ('moved','undone') ORDER BY id DESC",
     )?;
     let mut rows = query.query([])?;
-    let mut locations = Vec::new();
+    let mut locations = LegacyLocations::new();
     while let Some(row) = rows.next()? {
         let encoded: String = row.get(1)?;
         if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&encoded) {
-            if !snapshot.directory && hashes.contains(snapshot.hash.as_str()) {
-                locations.push((from_bytes(row.get(0)?), snapshot));
+            if !snapshot.directory {
+                locations
+                    .entry(snapshot.hash.clone())
+                    .or_default()
+                    .push((from_bytes(row.get(0)?), snapshot));
             }
         }
     }
@@ -242,44 +232,133 @@ fn prepare_transfers(history: Option<&Connection>) -> Result<Option<rusqlite::St
     )?))
 }
 
-fn locate_origins_bounded(
-    db: &Connection,
-    history: Option<&Connection>,
-    mut origins: Vec<Origin>,
-    candidates: &[Candidate],
-    available_unique_limit: Option<usize>,
-) -> Result<Vec<Located>> {
-    if origins.is_empty() {
-        return Ok(Vec::new());
-    }
-    let hashes = origins
-        .iter()
-        .filter(|item| item.path.is_none())
-        .map(|item| item.snapshot.hash.as_str())
-        .collect::<HashSet<_>>();
-    let legacy = match history {
-        Some(history) if !hashes.is_empty() => legacy_locations(history, &hashes)?,
-        _ => Vec::new(),
-    };
-    let mut transfer_query = prepare_transfers(history)?;
+// Older versions recorded only the folder itself in operations. Load the
+// mapping once per list, and only if an individual lookup actually fails.
+type FolderMoves = HashMap<PathBuf, Vec<(PathBuf, u64)>>;
 
-    let mut located = Vec::new();
-    let mut unique_available = HashSet::new();
-    for origin in &mut origins {
+fn folder_moves(history: &Connection) -> Result<FolderMoves> {
+    let mut moves = FolderMoves::new();
+    if !history.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='operations')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(moves);
+    }
+    let mut query = history.prepare(
+        "SELECT source,destination,state,snapshot FROM operations
+         WHERE state IN ('moved','undone')
+           AND CASE WHEN json_valid(snapshot) THEN json_extract(snapshot,'$.directory') END
+         ORDER BY id DESC",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(current) = serde_json::from_str::<Snapshot>(&row.get::<_, String>(3)?) else {
+            continue;
+        };
+        let source = from_bytes(row.get(0)?);
+        let destination = from_bytes(row.get(1)?);
+        if row.get::<_, String>(2)? == "undone" {
+            // The original path can have a new inode after a cross-disk undo.
+            moves
+                .entry(source.clone())
+                .or_default()
+                .push((source.clone(), current.stamp.ino));
+            moves
+                .entry(destination)
+                .or_default()
+                .push((source, current.stamp.ino));
+        } else {
+            moves
+                .entry(source)
+                .or_default()
+                .push((destination, current.stamp.ino));
+        }
+    }
+    Ok(moves)
+}
+
+fn moved_member(moves: &FolderMoves, path: &Path, snapshot: &Snapshot) -> Option<PathBuf> {
+    let mut found = None;
+    for ancestor in path.ancestors().skip(1) {
+        let Some(targets) = moves.get(ancestor) else {
+            continue;
+        };
+        for (root, inode) in targets {
+            if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && Stamp::of(&m).ino == *inode)
+            {
+                continue;
+            }
+            let candidate = root.join(path.strip_prefix(ancestor).ok()?);
+            if download_origin::verified_member(&candidate, snapshot.stamp.size, &snapshot.hash)
+                .is_some()
+            {
+                if found.as_ref().is_some_and(|other| other != &candidate) {
+                    return None;
+                }
+                found = Some(candidate);
+            }
+        }
+    }
+    found
+}
+
+struct LocationLookup<'a> {
+    history: Option<&'a Connection>,
+    transfers: Option<rusqlite::Statement<'a>>,
+    folders: Option<FolderMoves>,
+    legacy: Option<LegacyLocations>,
+}
+
+impl<'a> LocationLookup<'a> {
+    fn new(history: Option<&'a Connection>) -> Result<Self> {
+        Ok(Self {
+            history,
+            transfers: prepare_transfers(history)?,
+            folders: None,
+            legacy: None,
+        })
+    }
+
+    fn legacy_path(
+        &mut self,
+        origin: &Origin,
+        candidates: &[Candidate],
+    ) -> Result<Option<PathBuf>> {
+        for item in candidates {
+            if item.path.is_absolute() && item.url == origin.url {
+                if let Ok(actual) = item.path.canonicalize() {
+                    if same_file(&actual, &origin.snapshot) {
+                        return Ok(Some(actual));
+                    }
+                }
+            }
+        }
+        let Some(history) = self.history else {
+            return Ok(None);
+        };
+        if self.legacy.is_none() {
+            self.legacy = Some(legacy_locations(history)?);
+        }
+        Ok(self
+            .legacy
+            .as_ref()
+            .and_then(|index| index.get(&origin.snapshot.hash))
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|(_, snapshot)| origin.snapshot.same_content(snapshot))
+            })
+            .map(|(path, _)| path.clone()))
+    }
+
+    fn locate(
+        &mut self,
+        db: &Connection,
+        mut origin: Origin,
+        candidates: &[Candidate],
+    ) -> Result<Located> {
         if origin.path.is_none() {
-            origin.path = candidates
-                .iter()
-                .filter(|candidate| candidate.path.is_absolute() && candidate.url == origin.url)
-                .find_map(|candidate| {
-                    let actual = candidate.path.canonicalize().ok()?;
-                    same_file(&actual, &origin.snapshot).then_some(actual)
-                })
-                .or_else(|| {
-                    legacy
-                        .iter()
-                        .find(|(_, snapshot)| origin.snapshot.same_content(snapshot))
-                        .map(|(path, _)| path.clone())
-                });
+            origin.path = self.legacy_path(&origin, candidates)?;
             if let Some(path) = origin.path.as_ref() {
                 db.execute(
                     "INSERT OR IGNORE INTO download_locations(origin,path) VALUES(?1,?2)",
@@ -287,44 +366,41 @@ fn locate_origins_bounded(
                 )?;
             }
         }
-        let mut snapshot = origin.snapshot.clone();
-        if let (Some(query), Some(path)) = (transfer_query.as_mut(), origin.path.as_mut()) {
-            follow_transfers(query, path, &mut snapshot)?;
-        }
-        let available = origin
-            .path
-            .as_ref()
-            .is_some_and(|path| same_file(path, &snapshot));
-        if let Some(limit) = available_unique_limit {
-            let Some(path) = origin.path.as_ref().filter(|_| available) else {
-                continue;
-            };
-            if unique_available.insert(path.clone()) {
-                located.push(Located {
-                    id: origin.id,
-                    page: download_origin::web_url(&origin.page),
-                    url: origin.url.clone(),
-                    hash: snapshot.hash,
-                    path: origin.path.clone(),
-                    available,
-                });
-                if located.len() >= limit {
-                    break;
+        let mut snapshot = origin.snapshot;
+        let mut available = false;
+        if let Some(path) = origin.path.as_mut() {
+            available = same_file(path, &snapshot);
+            if !available {
+                if let Some(query) = self.transfers.as_mut() {
+                    follow_transfers(query, path, &mut snapshot)?;
+                    available = same_file(path, &snapshot);
                 }
             }
-            continue;
+            if !available {
+                if let Some(history) = self.history {
+                    if self.folders.is_none() {
+                        self.folders = Some(folder_moves(history)?);
+                    }
+                    if let Some(member) = self
+                        .folders
+                        .as_ref()
+                        .and_then(|moves| moved_member(moves, path, &snapshot))
+                    {
+                        *path = member;
+                        available = true;
+                    }
+                }
+            }
         }
-        located.push(Located {
+        Ok(Located {
             id: origin.id,
             page: download_origin::web_url(&origin.page),
-            url: origin.url.clone(),
+            url: origin.url,
             hash: snapshot.hash,
-            path: origin.path.clone(),
+            path: origin.path,
             available,
-        });
+        })
     }
-
-    Ok(located)
 }
 
 fn locate_origins(
@@ -333,7 +409,78 @@ fn locate_origins(
     origins: Vec<Origin>,
     candidates: &[Candidate],
 ) -> Result<Vec<Located>> {
-    locate_origins_bounded(db, history, origins, candidates, None)
+    let mut lookup = LocationLookup::new(history)?;
+    origins
+        .into_iter()
+        .map(|origin| lookup.locate(db, origin, candidates))
+        .collect()
+}
+
+fn locate_list(
+    db: &Connection,
+    history: Option<&Connection>,
+    page: &str,
+    candidates: &[Candidate],
+    limit: usize,
+    legacy_before: Option<i64>,
+) -> Result<Vec<Located>> {
+    let recent = page.is_empty();
+    let canonical = download_origin::page_url(page);
+    let mirror = animevost_mirror_path(&canonical);
+    let mut before = legacy_before.unwrap_or(i64::MAX);
+    let mut lookup = LocationLookup::new(history)?;
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    let mut missing = 0;
+    let mut unresolved = HashSet::new();
+    while seen.len() < limit && (legacy_before.is_none() || unresolved.len() < PAGE_SIZE) {
+        let mut batch = origin_batch(
+            db,
+            page,
+            &canonical,
+            mirror.as_deref().unwrap_or(""),
+            before,
+        )?;
+        let Some(last) = batch.last() else {
+            break;
+        };
+        before = last.id;
+        let done = batch.len() < PAGE_SIZE;
+        if let Some(expected) = &mirror {
+            batch.retain(|origin| animevost_mirror_path(&origin.page).as_ref() == Some(expected));
+        }
+        for origin in batch {
+            if legacy_before.is_some() && origin.path.is_some() {
+                continue;
+            }
+            let item = lookup.locate(db, origin, candidates)?;
+            if item.available {
+                let key = (
+                    item.path.clone(),
+                    (!recent).then(|| (item.url.clone(), item.hash.clone())),
+                );
+                if seen.insert(key) {
+                    result.push(item);
+                    if seen.len() == limit {
+                        break;
+                    }
+                }
+            } else if !recent && item.path.is_none() {
+                // Older downloads need a browser lookup. Missing paths in newer
+                // records must not consume the URL budget for this request.
+                if unresolved.len() < PAGE_SIZE && unresolved.insert(item.url.clone()) {
+                    result.push(item);
+                }
+            } else if !recent && missing < PAGE_SIZE {
+                missing += 1;
+                result.push(item);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 fn locate(
@@ -342,23 +489,7 @@ fn locate(
     page: &str,
     candidates: &[Candidate],
 ) -> Result<Vec<Located>> {
-    locate_origins(db, history, origins(db, page)?, candidates)
-}
-
-fn hidden_origins(db: &Connection, limit: usize) -> Result<Vec<Origin>> {
-    let mut query = db.prepare(
-        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
-         FROM download_origins o
-         JOIN download_hidden h ON h.origin=o.rowid
-         LEFT JOIN download_locations l ON l.origin=o.rowid
-         ORDER BY o.rowid DESC LIMIT ?1",
-    )?;
-    let mut rows = query.query([limit as i64])?;
-    let mut origins = Vec::new();
-    while let Some(row) = rows.next()? {
-        origins.push(read_origin_row(row)?);
-    }
-    Ok(origins)
+    locate_list(db, history, page, candidates, PAGE_SIZE, None)
 }
 
 fn recent_available(
@@ -366,7 +497,7 @@ fn recent_available(
     history: Option<&Connection>,
     limit: usize,
 ) -> Result<Vec<Located>> {
-    locate_origins_bounded(db, history, recent_origins(db, 200)?, &[], Some(limit))
+    locate_list(db, history, "", &[], limit, None)
 }
 
 fn to_entry(file: Located) -> Entry {
@@ -403,25 +534,6 @@ fn to_entry(file: Located) -> Entry {
     }
 }
 
-fn unique_entries(mut located: Vec<Located>) -> Vec<Located> {
-    let located_keys = located
-        .iter()
-        .filter(|item| item.path.is_some())
-        .map(|item| (item.url.clone(), item.hash.clone()))
-        .collect::<HashSet<_>>();
-    let mut paths = HashSet::new();
-    let mut unresolved = HashSet::new();
-    located.retain(|item| {
-        if let Some(path) = item.path.as_ref() {
-            paths.insert((path.clone(), item.url.clone(), item.hash.clone()))
-        } else {
-            let key = (item.url.clone(), item.hash.clone());
-            !located_keys.contains(&key) && unresolved.insert(key)
-        }
-    });
-    located
-}
-
 fn require_enabled() -> Result<()> {
     let lang = crate::i18n::configured_language();
     ensure!(
@@ -432,67 +544,146 @@ fn require_enabled() -> Result<()> {
     Ok(())
 }
 
-fn hidden_count(db: &Connection, history: Option<&Connection>) -> Result<usize> {
-    let mut seen_paths = HashSet::new();
-    for item in locate_origins(db, history, hidden_origins(db, 200)?, &[])? {
-        if item.available {
-            if let Some(path) = item.path {
-                seen_paths.insert(path);
-            }
-        }
-    }
-    Ok(seen_paths.len())
+fn hidden_count(db: &Connection) -> Result<usize> {
+    Ok(db.query_row("SELECT count(*) FROM download_hidden", [], |row| row.get(0))?)
 }
 
-pub(crate) fn list(page: &str, candidates: &[Candidate]) -> Result<PageDownloads> {
+fn legacy_page(located: &[Located]) -> (Vec<String>, Option<i64>) {
+    let mut urls = Vec::new();
+    let mut remaining = crate::browser_bridge::MAX_RESPONSE_SIZE / 4;
+    let mut last = None;
+    for entry in located.iter().filter(|file| file.path.is_none()) {
+        // Leave room for the visible downloads. URLs contain no control
+        // characters, so JSON escaping can at most double their byte length.
+        let cost = entry.url.len() * 2 + 3;
+        if cost > remaining && !urls.is_empty() {
+            return (urls, last);
+        }
+        remaining = remaining.saturating_sub(cost);
+        urls.push(entry.url.clone());
+        last = Some(entry.id);
+        if urls.len() == PAGE_SIZE {
+            return (urls, last);
+        }
+    }
+    (urls, None)
+}
+
+impl PageDownloads {
+    fn fit_response(mut self) -> Result<Self> {
+        // Long, repeated page URLs can outweigh the whole file list. Prefer
+        // retaining all rows and spend the remaining space on recent links.
+        let mut size = serde_json::to_vec(&self)?.len() + 128;
+        for entry in self
+            .files
+            .iter_mut()
+            .rev()
+            .chain(self.recent.iter_mut().rev())
+        {
+            if size <= crate::browser_bridge::MAX_RESPONSE_SIZE {
+                break;
+            }
+            size -= entry.page.len();
+            entry.page.clear();
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) fn list(
+    page: &str,
+    candidates: &[Candidate],
+    legacy_before: Option<i64>,
+) -> Result<PageDownloads> {
     require_enabled()?;
     let db = download_origin::database()?;
     let history = history()?;
     let clean_page = download_origin::web_url(page);
-    let (files, legacy_urls) = if clean_page.is_empty() {
-        (Vec::new(), Vec::new())
+    let (files, legacy_urls, legacy_before) = if clean_page.is_empty() {
+        (Vec::new(), Vec::new(), None)
     } else {
-        let located = unique_entries(locate(&db, history.as_ref(), &clean_page, candidates)?);
-        let mut legacy_urls = located
-            .iter()
-            .filter(|file| file.path.is_none())
-            .map(|file| file.url.clone())
-            .collect::<Vec<_>>();
-        legacy_urls.sort();
-        legacy_urls.dedup();
+        let located = if legacy_before.is_some() {
+            locate_list(
+                &db,
+                history.as_ref(),
+                &clean_page,
+                &[],
+                PAGE_SIZE,
+                legacy_before,
+            )?
+        } else {
+            locate(&db, history.as_ref(), &clean_page, candidates)?
+        };
+        let (legacy_urls, legacy_before) = legacy_page(&located);
         let files = located
             .into_iter()
             .filter(|file| file.available)
             .map(to_entry)
             .collect();
-        (files, legacy_urls)
+        (files, legacy_urls, legacy_before)
     };
     let recent = recent_available(&db, history.as_ref(), 25)?
         .into_iter()
         .map(to_entry)
         .collect();
-    let hidden_count = hidden_count(&db, history.as_ref())?;
-    Ok(PageDownloads {
+    let hidden_count = hidden_count(&db)?;
+    PageDownloads {
         files,
         recent,
         hidden_count,
         legacy_urls,
-    })
+        legacy_before,
+    }
+    .fit_response()
 }
 
-fn forget_in(db: &Connection, id: i64) -> Result<()> {
-    db.execute(
-        "INSERT OR IGNORE INTO download_hidden(origin)
-         SELECT rowid FROM download_origins
-         WHERE rowid=?1 OR (size, hash) IN (SELECT size, hash FROM download_origins WHERE rowid=?1)",
-        [id],
+fn forget_in(db: &Connection, history: Option<&Connection>, id: i64) -> Result<()> {
+    let Some(origin) = origin_by_id(db, id)? else {
+        return Ok(());
+    };
+    // Previous releases made a fresh row for each transfer. Only hide those
+    // earlier rows if the journal resolves them to this very same file.
+    let mut aliases = vec![id];
+    let mut query = db.prepare(
+        "SELECT o.rowid,o.page,o.url,o.hash,o.device,o.inode,o.size,o.mtime,o.ns,o.ctime,o.cns,l.path
+         FROM download_origins o JOIN download_locations l ON l.origin=o.rowid
+         WHERE o.size=?1 AND o.hash=?2 AND o.page=?3 AND o.url=?4 AND o.rowid<>?5",
     )?;
+    let mut rows = query.query(params![
+        origin.snapshot.stamp.size,
+        origin.snapshot.hash,
+        origin.page,
+        origin.url,
+        id,
+    ])?;
+    let mut candidates = vec![origin];
+    while let Some(row) = rows.next()? {
+        candidates.push(read_origin_row(row)?);
+    }
+    if candidates.len() > 1 {
+        let mut matches = locate_origins(db, history, candidates, &[])?.into_iter();
+        if let Some(selected) = matches.next().filter(|item| item.available) {
+            aliases.extend(
+                matches
+                    .filter(|item| item.available && item.path == selected.path)
+                    .map(|item| item.id),
+            );
+        }
+    }
+    let tx = db.unchecked_transaction()?;
+    for alias in aliases {
+        tx.execute(
+            "INSERT OR IGNORE INTO download_hidden(origin) VALUES(?1)",
+            [alias],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
 pub(crate) fn forget(id: i64) -> Result<()> {
     require_enabled()?;
-    forget_in(&download_origin::database()?, id)
+    forget_in(&download_origin::database()?, history()?.as_ref(), id)
 }
 
 fn restore_hidden_in(db: &Connection) -> Result<()> {
@@ -655,9 +846,289 @@ mod tests {
     }
 
     #[test]
+    fn reusing_a_numeric_name_and_mtime_does_not_transfer_another_files_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let file = temp.path().join("123456.png");
+        let replacement = temp.path().join("new.part");
+        fs::write(&file, b"first").unwrap();
+        let id = add(&db, &file, PAGE, "https://cdn.test/file", true);
+        db.execute("INSERT INTO download_titles VALUES(?1,'Old')", [id])
+            .unwrap();
+        let original = Snapshot::read(&file).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(
+            download_origin::details_for_file(&db, &file, &original.stamp, || panic!(
+                "exact match should not rehash"
+            ))
+            .unwrap()
+            .2,
+            "Old"
+        );
+
+        let replace = |data: &[u8]| {
+            fs::write(&replacement, data).unwrap();
+            fs::File::open(&replacement)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            fs::rename(&replacement, &file).unwrap();
+            Snapshot::read(&file).unwrap()
+        };
+        let changed = replace(b"other");
+        assert_ne!(original.stamp.ino, changed.stamp.ino);
+        assert!(download_origin::origin_for_file(&db, &file, &changed.stamp).is_none());
+        assert!(download_origin::title_for_file(&db, &file, &changed).is_none());
+        let copy = replace(b"first");
+        assert_eq!(
+            download_origin::title_for_file(&db, &file, &copy).as_deref(),
+            Some("Old")
+        );
+        assert_eq!(
+            download_origin::origin_for_file(&db, &file, &copy.stamp)
+                .unwrap()
+                .0,
+            PAGE
+        );
+        add(&db, &file, OTHER_PAGE, "https://cdn.test/new", true);
+        assert_eq!(
+            download_origin::origin_for_file(&db, &file, &copy.stamp)
+                .unwrap()
+                .0,
+            OTHER_PAGE
+        );
+        assert!(download_origin::title_for_file(&db, &file, &copy).is_none());
+    }
+
+    fn check_bundle_downloads(destination: &Path) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Downloads");
+        let source = root.join("Game");
+        let target = destination.join("Game");
+        fs::create_dir_all(source.join("data")).unwrap();
+        let mut engine =
+            Engine::open(&temp.path().join("cfg"), &temp.path().join("state")).unwrap();
+        let mut config = engine.config.clone();
+        config.root = root;
+        engine.persist(config).unwrap();
+        let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
+        let older = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        download_origin::create_tables(&older).unwrap();
+        let files = ["patch.zip", "data/addon.zip"];
+        for file in files {
+            let item = source.join(file);
+            fs::write(&item, file).unwrap();
+            for db in [&db, &older] {
+                add(
+                    db,
+                    &item,
+                    PAGE,
+                    &format!("https://example.test/{file}"),
+                    true,
+                );
+            }
+        }
+        let check = |folder: &Path, history: &Connection| {
+            let expected = files
+                .map(|name| folder.join(name))
+                .into_iter()
+                .collect::<HashSet<_>>();
+            for (db, history) in [(&db, None), (&older, Some(history))] {
+                let on_page = locate(db, history, PAGE, &[]).unwrap();
+                assert_eq!(on_page.len(), 2);
+                for item in on_page {
+                    assert!(item.available && expected.contains(&item.path.unwrap()));
+                }
+                let recent = recent_available(db, history, 25).unwrap();
+                assert_eq!(recent.len(), 2);
+            }
+        };
+        check(&source, &engine.db);
+        engine.command(&serde_json::json!({"op":"add_directory","path":source}).to_string());
+        engine
+            .scan_at(std::time::Instant::now() + Duration::from_secs(65))
+            .unwrap();
+        let id = engine.queue[0]["id"].as_str().unwrap().to_owned();
+        engine.move_one(&id, destination.to_str().unwrap()).unwrap();
+        check(&target, &engine.db);
+        let operation = engine.history().unwrap()[0]["id"].as_i64().unwrap();
+        engine.undo(operation).unwrap();
+        check(&source, &engine.db);
+        fs::write(source.join("patch.zip"), "bad!!.zip").unwrap();
+        assert_eq!(
+            recent_available(&older, Some(&engine.db), 25)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn downloads_follow_folder_moves_and_undo_with_or_without_the_updated_database() {
+        let destination = tempfile::tempdir().unwrap();
+        check_bundle_downloads(destination.path());
+    }
+
+    #[test]
+    fn downloads_follow_folder_moves_across_filesystems_and_undo() {
+        let destination = crate::core::tests::other_device();
+        check_bundle_downloads(destination.path());
+    }
+
+    #[test]
+    fn hiding_does_not_affect_other_downloads_even_from_the_same_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let url = "https://cdn.test/file";
+        for (name, page) in [("first", PAGE), ("second", PAGE), ("third", OTHER_PAGE)] {
+            let file = temp.path().join(name);
+            fs::write(&file, b"same").unwrap();
+            add(&db, &file, page, url, true);
+        }
+        forget_in(&db, None, 1).unwrap();
+        let visible = recent_available(&db, None, 25).unwrap();
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|item| item.id != 1));
+        assert_eq!(hidden_count(&db).unwrap(), 1);
+    }
+
+    #[test]
+    fn recovery_and_lists_include_older_entries_after_two_hundred_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let first = temp.path().join("0");
+        for index in 0..=PAGE_SIZE {
+            let file = temp.path().join(index.to_string());
+            fs::write(&file, index.to_string()).unwrap();
+            let id = add(&db, &file, PAGE, "https://cdn.test/file", true);
+            forget_in(&db, None, id).unwrap();
+            if index != 0 {
+                fs::remove_file(file).unwrap();
+            }
+        }
+        assert_eq!(hidden_count(&db).unwrap(), PAGE_SIZE + 1);
+        assert!(recent_available(&db, None, 25).unwrap().is_empty());
+        restore_hidden_in(&db).unwrap();
+        assert_eq!(hidden_count(&db).unwrap(), 0);
+        let entry = locate(&db, None, PAGE, &[])
+            .unwrap()
+            .into_iter()
+            .find(|item| item.available)
+            .unwrap();
+        assert_eq!(entry.path, Some(first.clone()));
+        let recent = recent_available(&db, None, 25).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].path.as_ref(), Some(&first));
+
+        // The same old entry should also be found when the browser alone
+        // still knows the path and recent entries have already disappeared.
+        db.execute("DELETE FROM download_locations WHERE origin=1", [])
+            .unwrap();
+        let missing = locate(&db, None, PAGE, &[]).unwrap();
+        assert!(missing
+            .iter()
+            .any(|entry| entry.id == 1 && entry.path.is_none()));
+        let resolved = locate(
+            &db,
+            None,
+            PAGE,
+            &[Candidate {
+                path: first,
+                url: "https://cdn.test/file".into(),
+            }],
+        )
+        .unwrap();
+        assert!(resolved
+            .iter()
+            .any(|entry| entry.id == 1 && entry.available));
+    }
+
+    #[test]
+    fn long_urls_fit_the_browser_response_without_losing_downloads() {
+        let located = (1..=PAGE_SIZE as i64)
+            .rev()
+            .map(|id| Located {
+                id,
+                page: format!("https://example.test/{}", "p".repeat(5000)),
+                url: format!("https://cdn.test/{id}?{}", "u".repeat(5000)),
+                hash: String::new(),
+                path: None,
+                available: false,
+            })
+            .collect::<Vec<_>>();
+        let (urls, before) = legacy_page(&located);
+        assert!(urls.len() < PAGE_SIZE && !urls.is_empty());
+        assert_eq!(before, Some(located[urls.len() - 1].id));
+        let next = legacy_page(&located[urls.len()..]);
+        assert_eq!(next.0[0], located[urls.len()].url);
+        let files = located
+            .into_iter()
+            .map(|mut file| {
+                file.path = Some(PathBuf::from(format!("/downloads/{}.bin", file.id)));
+                file.available = true;
+                to_entry(file)
+            })
+            .collect();
+        let reply = PageDownloads {
+            files,
+            recent: Vec::new(),
+            hidden_count: 0,
+            legacy_urls: urls,
+            legacy_before: before,
+        }
+        .fit_response()
+        .unwrap();
+        assert_eq!(reply.files.len(), PAGE_SIZE);
+        assert!(
+            serde_json::to_vec(&reply).unwrap().len() + 128
+                <= crate::browser_bridge::MAX_RESPONSE_SIZE
+        );
+    }
+
+    #[test]
+    fn legacy_urls_continue_after_a_page_of_missing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        for index in 0..=PAGE_SIZE {
+            let path = temp.path().join(index.to_string());
+            fs::write(&path, index.to_string()).unwrap();
+            add(
+                &db,
+                &path,
+                PAGE,
+                &format!("https://cdn.test/{index}"),
+                false,
+            );
+        }
+        let (urls, cursor) = legacy_page(&locate(&db, None, PAGE, &[]).unwrap());
+        assert_eq!(urls.len(), PAGE_SIZE);
+        assert!(cursor.is_some());
+        let next = locate_list(&db, None, PAGE, &[], PAGE_SIZE, cursor).unwrap();
+        let (older, cursor) = legacy_page(&next);
+        assert_eq!(older, ["https://cdn.test/0"]);
+        assert!(cursor.is_none());
+        let found = locate(
+            &db,
+            None,
+            PAGE,
+            &[Candidate {
+                path: temp.path().join("0"),
+                url: older[0].clone(),
+            }],
+        )
+        .unwrap();
+        assert!(found.iter().any(|entry| entry.id == 1 && entry.available));
+    }
+
+    #[test]
     fn page_keeps_both_downloads_and_follows_sorter_across_filesystems_and_undo() {
         let temp = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let other = crate::core::tests::other_device();
         let first = temp.path().join("first.zip");
         let second = temp.path().join("second.zip");
         let target = other.path().join("first (2).zip");
@@ -694,7 +1165,7 @@ mod tests {
             .finish_transfer(1, &first, &target, &snapshot, &after, "moved", "")
             .unwrap();
 
-        let files = unique_entries(locate(&db, Some(&engine.db), PAGE, &[]).unwrap());
+        let files = locate(&db, Some(&engine.db), PAGE, &[]).unwrap();
         assert_eq!(files.len(), 2);
         assert!(files
             .iter()
@@ -876,13 +1347,33 @@ mod tests {
         assert_eq!(resolved[0].path.as_deref(), Some(moved.as_path()));
         assert!(resolved[0].available);
 
-        forget_in(&db, episode_id).unwrap();
-        assert_eq!(hidden_count(&db, Some(&history)).unwrap(), 1);
+        forget_in(&db, Some(&history), episode_id).unwrap();
+        assert_eq!(hidden_count(&db).unwrap(), 1);
         assert!(recent_available(&db, Some(&history), 10)
             .unwrap()
             .is_empty());
         restore_hidden_in(&db).unwrap();
-        assert_eq!(hidden_count(&db, Some(&history)).unwrap(), 0);
+        assert_eq!(hidden_count(&db).unwrap(), 0);
+        assert_eq!(recent_available(&db, Some(&history), 10).unwrap().len(), 1);
+
+        // A pre-upgrade move may have a second origin for the target.
+        db.execute(
+            "UPDATE download_origins SET cns=cns+1 WHERE rowid=?1",
+            [episode_id],
+        )
+        .unwrap();
+        let newer = add(
+            &db,
+            &moved,
+            "https://v14.vost.pw/tip/tv/4056.html",
+            "https://cdn.vost.pw/episode.mp4",
+            true,
+        );
+        forget_in(&db, Some(&history), newer).unwrap();
+        assert!(recent_available(&db, Some(&history), 10)
+            .unwrap()
+            .is_empty());
+        restore_hidden_in(&db).unwrap();
         assert_eq!(recent_available(&db, Some(&history), 10).unwrap().len(), 1);
     }
 

@@ -75,7 +75,6 @@ Item {
                     console.log("TRAY_WINDOW_OPEN", host.testOpens)
                     if (host.testOpens > 10 && reply.history.some(entry => entry.source.endsWith("/tray-sort.png") && entry.state === "moved")) {
                         console.log("TRAY_REOPENED_WITH_HISTORY")
-                        Qt.quit()
                     }
                 }
             }
@@ -97,7 +96,8 @@ Item {
                 host.windowBusy = false
                 worker.watching(false)
                 if (host.lifecycleTest) console.log("TRAY_WINDOW_UNLOADED", host.testOpens)
-                if (host.noTray || (Qt.application.arguments.includes("--smoke-test") && !host.lifecycleTest))
+                if (host.noTray || (host.lifecycleTest && host.testOpens > 10)
+                        || (Qt.application.arguments.includes("--smoke-test") && !host.lifecycleTest))
                     Qt.quit()
             }
         }
@@ -107,11 +107,12 @@ Item {
         visible: available
         icon.source: "qrc:/icons/app.svg"
         tooltip: host.tr("tray.tooltip", {
+            name: Qt.application.displayName,
             mode: host.tr(host.mode === "automatic" ? "tray.mode.automatic" : host.mode === "paused" ? "tray.mode.paused" : "tray.mode.manual")
         })
         onActivated: function(reason) {
             if (reason !== Platform.SystemTrayIcon.Trigger && reason !== Platform.SystemTrayIcon.DoubleClick) return
-            if (worker.windowRunning() && (!host.lifecycleTest || host.testOpens <= 10)) worker.sendWindow('{"window_action":"close"}')
+            if (worker.windowRunning()) worker.sendWindow('{"window_action":"close"}')
             else host.openQueue()
         }
         menu: Platform.Menu {

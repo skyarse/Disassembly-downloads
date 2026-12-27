@@ -96,6 +96,15 @@ impl Engine {
                 && root.canonicalize()? == root,
             "Исходная папка изменилась или больше не отслеживается"
         );
+        self.validate_location(path, true)?;
+        ensure!(
+            !has_aria2_marker(path),
+            "{}",
+            crate::i18n::text(
+                crate::i18n::resolve_language(&self.config.language),
+                "reason.downloading"
+            )
+        );
         Ok(root)
     }
 
@@ -139,7 +148,7 @@ impl Engine {
             && !snapshot.directory)
             .then(|| {
                 let db = download_origin::open_readonly(&self.state_directory)?;
-                let title = download_origin::title_for_file(&db, &pending.path, &snapshot.stamp)?;
+                let title = download_origin::title_for_file(&db, &pending.path, snapshot)?;
                 download_origin::numeric_renamed_filename(&pending.path, &title, &rule_extensions)
             })
             .flatten()
@@ -280,7 +289,7 @@ impl Engine {
                     );
                     let target = from_bytes(destination.clone());
                     serde_json::from_str::<Snapshot>(snapshot)?
-                        .verify_stamp(&target)
+                        .verify_entry(&target)
                         .with_context(|| target.display().to_string())?;
                 }
                 Ok(())
@@ -306,23 +315,26 @@ impl Engine {
         let mut paths = HashSet::new();
         for group in groups {
             let primary = &group.entries[0];
+            ensure!(
+                self.pending
+                    .get(&group.token)
+                    .is_some_and(|item| item.snapshot.is_some()),
+                "{}",
+                crate::i18n::text(&self.config.language, "err.preview_stale")
+            );
             let root = self.registered_root(&primary.source)?;
             let (directory, device) =
                 self.resolve_destination(root, Path::new(&group.folder), false)?;
             if !primary.snapshot.directory && media::video(&primary.source) {
                 let origins_db = download_origin::open_readonly(&self.state_directory);
                 let current =
-                    self.subtitle_catalog(&self.source_entries(root)?, origins_db.as_ref());
+                    self.subtitle_catalog(&self.source_entries(root)?.0, origins_db.as_ref());
                 if let Some(subtitles) = current.files.get(&primary.source) {
                     for subtitle in subtitles {
                         if group.entries.iter().any(|entry| &entry.source == subtitle) {
                             continue;
                         }
-                        let deferred = self.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM deferred WHERE path=?1)",
-                            [bytes(subtitle)],
-                            |row| row.get::<_, bool>(0),
-                        )?;
+                        let deferred = self.is_deferred(subtitle)?;
                         ensure!(deferred, "Появились новые субтитры. Обновите предпросмотр");
                     }
                 }
@@ -338,7 +350,8 @@ impl Engine {
                     "Назначение уже занято: {}",
                     item.destination.display()
                 );
-                item.snapshot.verify_stamp(&item.source)?;
+                self.registered_root(&item.source)?;
+                item.snapshot.verify_entry(&item.source)?;
             }
         }
 
@@ -448,11 +461,15 @@ impl Engine {
     }
 
     pub(super) fn copy_has_progress(&self, id: i64) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM copies WHERE operation=?1 AND fingerprint IS NOT NULL)",
+        match self.db.query_row(
+            "SELECT temporary, fingerprint IS NOT NULL FROM copies WHERE operation=?1",
             [id],
-            |row| row.get(0),
-        )?)
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+        ) {
+            Ok((temporary, verified)) => Ok(verified || present(&from_bytes(temporary))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(super) fn transfer(
@@ -465,6 +482,11 @@ impl Engine {
         device: u64,
     ) -> Result<Snapshot> {
         expected.verify(source)?;
+        ensure!(
+            !has_aria2_marker(source),
+            "{}",
+            crate::i18n::text(&self.config.language, "reason.downloading")
+        );
         let destination_parent = destination.parent().context("Нет целевой папки")?;
         let source_parent = source.parent().context("Нет исходной папки")?;
         ensure!(
@@ -495,12 +517,6 @@ impl Engine {
                 );
                 read
             };
-            let _ = download_origin::carry_in(
-                &self.state_directory,
-                expected,
-                &moved,
-                Some(destination),
-            );
             return Ok(moved);
         }
 
@@ -524,97 +540,32 @@ impl Engine {
             params![id, serde_json::to_string(&staged)?],
         )?;
         if let Some(tree) = &source_tree {
-            if let Err(error) = tree.verify(source, false) {
-                let _ = payload::remove_tree(&temporary);
-                return Err(error);
-            }
+            tree.verify(source, false)
+                .with_context(|| temporary.display().to_string())?;
         }
-        ensure!(
-            Stamp::of(&fs::symlink_metadata(source)?) == expected.stamp,
-            "Файл изменился во время переноса"
-        );
+        expected.verify_stamp(source)?;
         ensure!(
             staged.stamp.dev == device && fs::metadata(destination_parent)?.dev() == device,
             "Диск назначения отключён или изменился"
         );
-        rename_noreplace(&temporary, destination)?;
-        let published = if !expected.directory {
-            let meta = fs::symlink_metadata(destination)?;
-            let stamp = Stamp::of(&meta);
-            ensure!(
-                stamp.dev == staged.stamp.dev
-                    && stamp.ino == staged.stamp.ino
-                    && stamp.size == staged.stamp.size
-                    && stamp.mtime == staged.stamp.mtime
-                    && stamp.mtime_ns == staged.stamp.mtime_ns,
-                "Итоговая копия не прошла проверку"
-            );
-            Snapshot {
-                stamp,
-                hash: staged.hash.clone(),
-                directory: false,
-            }
-        } else {
-            let read = Snapshot::read(destination)?;
-            ensure!(
-                staged.same_content(&read),
-                "Итоговая копия не прошла проверку"
-            );
-            read
-        };
         ensure!(
-            Stamp::of(&fs::symlink_metadata(source)?) == expected.stamp,
-            "Исходник изменился"
+            !has_aria2_marker(source),
+            "{}",
+            crate::i18n::text(&self.config.language, "reason.downloading")
         );
+        rename_noreplace(&temporary, destination)?;
+        expected.verify_stamp(source)?;
         rename_noreplace(source, &holding)?;
-        let mut source_changed = false;
-        let ready = (|| -> Result<()> {
-            let source_ok = verify_source_before_removal(&holding, expected, source_tree.as_ref());
-            if let Err(error) = source_ok {
-                source_changed = true;
-                return Err(error);
-            }
-            ensure!(
-                fs::metadata(destination_parent)?.dev() == device
-                    && Stamp::of(&fs::symlink_metadata(destination)?) == published.stamp,
-                "Копия недоступна или изменилась"
-            );
-            Ok(())
-        })();
-        if let Err(error) = ready {
-            rename_noreplace(&holding, source)
-                .with_context(|| format!("{error:#}. Исходник: {}", holding.display()))?;
-            if source_changed
-                && fs::metadata(destination_parent).is_ok_and(|meta| meta.dev() == device)
-                && fs::symlink_metadata(destination)
-                    .is_ok_and(|meta| Stamp::of(&meta) == published.stamp)
-            {
-                if expected.directory {
-                    let _ = payload::remove_tree(destination);
-                } else {
-                    let _ = fs::remove_file(destination);
-                }
-            }
-            return Err(error);
-        }
-        let removed = if expected.directory {
-            payload::remove_tree(&holding)
-        } else {
-            fs::remove_file(&holding)
-        };
-        removed.with_context(|| {
-            format!(
-                "Копия проверена, но не удалось убрать остаток исходника: {}",
-                holding.display()
-            )
-        })?;
-        sync_dir(source_parent)?;
-        let _ = super::download_origin::carry_in(
-            &self.state_directory,
+        let published = finish_copy(
+            source,
+            &holding,
+            destination,
             expected,
-            &published,
-            Some(destination),
-        );
+            &staged,
+            source_tree.as_ref(),
+            &self.config.language,
+        )?;
+        sync_dir(source_parent)?;
         Ok(published)
     }
 
@@ -742,53 +693,60 @@ impl Engine {
         Ok((result, skipped))
     }
 
-    pub(super) fn trash_items(&mut self, ids: &[String]) -> (usize, Option<anyhow::Error>) {
+    pub(super) fn trash_selection(&self, ids: &[String]) -> Result<Vec<(PathBuf, Snapshot)>> {
         let lang = crate::i18n::resolve_language(&self.config.language);
         let mut seen = HashSet::new();
-        let mut paths = Vec::new();
+        let mut files = Vec::new();
         for id in ids {
-            let Some(item) = self.pending.get(id) else {
-                return (
-                    0,
-                    Some(anyhow::anyhow!(
-                        "{}",
-                        crate::i18n::text(lang, "err.preview_stale")
-                    )),
-                );
-            };
-            if let Err(error) = self.registered_root(&item.path) {
-                return (0, Some(error));
-            }
-            let Some(snapshot) = item.snapshot.as_ref() else {
-                return (
-                    0,
-                    Some(anyhow::anyhow!(
-                        "{}",
-                        crate::i18n::text(lang, "err.not_ready_trash")
-                    )),
-                );
-            };
-            if let Err(error) = snapshot.verify_stamp(&item.path) {
-                return (0, Some(error));
-            }
-            if seen.insert(item.path.clone()) {
-                paths.push(item.path.clone());
-            }
-            for companion in &item.companions {
-                if let Some(comp_snap) = self.snapshots.get(companion) {
-                    if let Err(error) = comp_snap.verify_stamp(companion) {
-                        return (0, Some(error));
-                    }
-                    if seen.insert(companion.clone()) {
-                        paths.push(companion.clone());
-                    }
+            let item = self
+                .pending
+                .get(id)
+                .with_context(|| crate::i18n::text(lang, "err.preview_stale"))?;
+            let primary = item
+                .snapshot
+                .as_ref()
+                .with_context(|| crate::i18n::text(lang, "err.not_ready_trash"))?;
+            for path in std::iter::once(&item.path).chain(&item.companions) {
+                if !seen.insert(path) {
+                    continue;
                 }
+                self.registered_root(path)?;
+                let snapshot = if path == &item.path {
+                    primary
+                } else {
+                    self.snapshots
+                        .get(path)
+                        .with_context(|| crate::i18n::text(lang, "err.preview_stale"))?
+                };
+                snapshot.verify_entry(path)?;
+                files.push((path.clone(), snapshot.clone()));
             }
         }
+        Ok(files)
+    }
+
+    pub(super) fn trash_items(&mut self, ids: &[String]) -> (usize, Option<anyhow::Error>) {
+        let files = match self.trash_selection(ids) {
+            Ok(files) => files,
+            Err(error) => return (0, Some(error)),
+        };
         self.preview = None;
         let mut trashed = 0;
-        for path in paths {
-            if let Err(error) = move_to_trash(&path) {
+        for (path, snapshot) in files {
+            let result = move_to_trash(&path, || {
+                self.registered_root(&path)?;
+                snapshot.verify_stamp(&path)?;
+                if snapshot.directory {
+                    self.directory_manifests
+                        .get(&path)
+                        .with_context(|| {
+                            crate::i18n::text(&self.config.language, "err.preview_stale")
+                        })?
+                        .verify(&path, false)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
                 return (trashed, Some(error));
             }
             self.directories.remove(&path);
@@ -804,24 +762,73 @@ impl Engine {
     }
 }
 
-fn verify_source_before_removal(
+// The destination is already visible to other applications. A rollback must
+// never delete it, even if the original changed while the copy was in progress.
+fn finish_copy(
+    source: &Path,
     holding: &Path,
+    destination: &Path,
     expected: &Snapshot,
+    staged: &Snapshot,
     source_tree: Option<&payload::TreeManifest>,
-) -> Result<()> {
-    let held_stamp = Stamp::of(&fs::symlink_metadata(holding)?);
-    ensure!(
-        held_stamp.dev == expected.stamp.dev
-            && held_stamp.ino == expected.stamp.ino
-            && held_stamp.size == expected.stamp.size
-            && held_stamp.mtime == expected.stamp.mtime
-            && held_stamp.mtime_ns == expected.stamp.mtime_ns,
-        "Исходник изменился"
-    );
-    if let Some(tree) = source_tree {
-        tree.verify(holding, true)?;
-    }
-    Ok(())
+    language: &str,
+) -> Result<Snapshot> {
+    let check = (|| -> Result<_> {
+        let copied_tree = if expected.directory {
+            Some(payload::tree_manifest(destination)?)
+        } else {
+            None
+        };
+        let published = Snapshot::read(destination)?;
+        ensure!(
+            staged.same_content(&published) && expected.same_payload(&published),
+            "{}",
+            crate::i18n::text(language, "err.copy_changed")
+        );
+        let held = Snapshot::read(holding)?;
+        ensure!(
+            expected.same_content(&held),
+            "{}",
+            crate::i18n::text(language, "err.file_changed")
+        );
+        if let Some(tree) = source_tree {
+            tree.verify(holding, true)?;
+        }
+        if let Some(tree) = &copied_tree {
+            tree.verify(destination, false)?;
+        }
+        published.verify_stamp(destination)?;
+        held.verify_stamp(holding)?;
+        Ok((published, copied_tree))
+    })();
+    let review = |key, path: &Path| {
+        crate::i18n::format(
+            language,
+            key,
+            &[
+                ("source", path.display().to_string()),
+                ("destination", destination.display().to_string()),
+            ],
+        )
+    };
+    let (published, copied_tree) = match check {
+        Ok(value) => value,
+        Err(error) => {
+            rename_noreplace(holding, source)
+                .with_context(|| format!("{error:#}. {}", review("err.copy_review", holding)))?;
+            return Err(error).context(review("err.copy_review", source));
+        }
+    };
+    let removed = match (source_tree, copied_tree.as_ref()) {
+        (Some(tree), Some(copy)) => tree.remove_copied(holding, destination, copy),
+        (None, None) => fs::remove_file(holding).map_err(anyhow::Error::from),
+        _ => Err(anyhow::anyhow!(crate::i18n::text(
+            language,
+            "err.copy_changed"
+        ))),
+    };
+    removed.with_context(|| review("err.copy_cleanup", holding))?;
+    Ok(published)
 }
 
 fn current_deletion_date() -> String {
@@ -843,8 +850,12 @@ fn current_deletion_date() -> String {
     )
 }
 
-fn xdg_trash_fallback(path: &Path) -> Result<()> {
-    let data = crate::browser_bridge::host_data_local_dir().context("Не найдена папка данных")?;
+fn xdg_trash_fallback(
+    path: &Path,
+    data: &Path,
+    verify: impl Fn() -> Result<()>,
+    rename: impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let files_dir = data.join("Trash/files");
     let info_dir = data.join("Trash/info");
     fs::create_dir_all(&files_dir)?;
@@ -895,11 +906,18 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         };
-        if info.write_all(info_body.as_bytes()).is_err() || info.sync_all().is_err() {
+        // Make the restore record durable before publishing the file in Trash.
+        let prepared = (|| -> Result<()> {
+            info.write_all(info_body.as_bytes())?;
+            info.sync_all()?;
+            sync_dir(&info_dir)?;
+            verify()
+        })();
+        if let Err(error) = prepared {
             let _ = fs::remove_file(&info_path);
-            continue;
+            return Err(error);
         }
-        match rename_noreplace(path, &target_path) {
+        match rename(path, &target_path) {
             Ok(()) => return Ok(()),
             Err(error)
                 if error
@@ -909,40 +927,229 @@ fn xdg_trash_fallback(path: &Path) -> Result<()> {
                 let _ = fs::remove_file(&info_path);
                 continue;
             }
-            Err(_) => {
-                let _ = fs::remove_file(&info_path);
-                bail!("Не удалось переместить файл в корзину");
+            Err(error) => {
+                // rename_noreplace can fail to sync a directory after a successful
+                // rename. Keep the restore record unless the move clearly failed.
+                if present(path)
+                    && fs::symlink_metadata(&target_path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    let _ = fs::remove_file(&info_path);
+                }
+                return Err(error).with_context(|| target_path.display().to_string());
             }
         }
     }
     bail!("Не удалось выбрать имя в корзине")
 }
 
-fn move_to_trash(path: &Path) -> Result<()> {
-    if host_command("gio")
-        .args(["trash", "--"])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-    {
-        return Ok(());
-    }
-    for cli in ["kioclient", "kioclient5"] {
-        if host_command(cli)
-            .args(["--noninteractive", "move", "--"])
-            .arg(path)
-            .arg("trash:/")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-        {
-            return Ok(());
+fn trash_with_tools(
+    path: &Path,
+    verify: &impl Fn() -> Result<()>,
+    mut run: impl FnMut(&mut std::process::Command) -> bool,
+) -> Result<bool> {
+    for cli in ["gio", "kioclient", "kioclient5"] {
+        let mut command = host_command(cli);
+        if cli == "gio" {
+            command.args(["trash", "--"]).arg(path);
+        } else {
+            command
+                .args(["--noninteractive", "move", "--"])
+                .arg(path)
+                .arg("trash:/");
+        }
+        // A failed helper may have taken long enough for the selection to change.
+        verify()?;
+        if run(&mut command) {
+            return Ok(true);
         }
     }
-    xdg_trash_fallback(path)
+    Ok(false)
+}
+
+fn move_to_trash(path: &Path, verify: impl Fn() -> Result<()>) -> Result<()> {
+    if trash_with_tools(path, &verify, |command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })? {
+        return Ok(());
+    }
+    let data = crate::browser_bridge::host_data_local_dir().context("Не найдена папка данных")?;
+    xdg_trash_fallback(path, &data, verify, rename_noreplace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tests::other_device;
+
+    #[test]
+    fn trash_rechecks_after_each_failed_helper() {
+        for replace_on in 1..=2 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("example.bin");
+            fs::write(&path, b"old").unwrap();
+            let snapshot = Snapshot::read(&path).unwrap();
+            let mut attempts = 0;
+            let result = trash_with_tools(&path, &|| snapshot.verify_stamp(&path), |_| {
+                attempts += 1;
+                if attempts == replace_on {
+                    fs::write(&path, b"new version").unwrap();
+                }
+                false
+            });
+            assert!(result.is_err());
+            assert_eq!(attempts, replace_on);
+            assert_eq!(fs::read(path).unwrap(), b"new version");
+        }
+    }
+
+    #[test]
+    fn trash_fallback_rechecks_before_rename_and_cleans_unused_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let path = data.join("example.bin");
+        fs::write(&path, b"old").unwrap();
+        let snapshot = Snapshot::read(&path).unwrap();
+        fs::write(&path, b"new version").unwrap();
+        let result = xdg_trash_fallback(
+            &path,
+            data,
+            || snapshot.verify_stamp(&path),
+            rename_noreplace,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"new version");
+        assert!(!data.join("Trash/files/example.bin").exists());
+        assert!(!data.join("Trash/info/example.bin.trashinfo").exists());
+    }
+
+    #[test]
+    fn trash_fallback_keeps_restore_record_after_rename_sync_failure() {
+        for renamed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            let path = data.join("example.bin");
+            let target = data.join("Trash/files/example.bin");
+            let info = data.join("Trash/info/example.bin.trashinfo");
+            fs::write(&path, b"contents").unwrap();
+            let error = xdg_trash_fallback(
+                &path,
+                data,
+                || Ok(()),
+                |from, to| {
+                    if renamed {
+                        fs::rename(from, to)?;
+                    }
+                    Err(std::io::Error::from_raw_os_error(libc::EIO).into())
+                },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(target.to_str().unwrap()));
+            if renamed {
+                assert!(!path.exists());
+                assert_eq!(fs::read(target).unwrap(), b"contents");
+                assert!(fs::read_to_string(info).unwrap().contains("example.bin"));
+            } else {
+                assert_eq!(fs::read(path).unwrap(), b"contents");
+                assert!(!target.exists());
+                assert!(!info.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_concurrent_edits_on_both_sides_of_a_directory_move() {
+        for edit_source in [false, true] {
+            let from = tempfile::tempdir().unwrap();
+            let to = other_device();
+            let source = from.path().join("Game");
+            let holding = from.path().join(".original.part");
+            let destination = to.path().join("Game");
+            fs::create_dir_all(source.join("data")).unwrap();
+            fs::write(source.join("data/save"), b"initial").unwrap();
+            let expected = Snapshot::read(&source).unwrap();
+            let manifest = payload::tree_manifest(&source).unwrap();
+            let staged = payload::stage(&source, &destination, &expected).unwrap();
+            rename_noreplace(&source, &holding).unwrap();
+            if edit_source {
+                fs::write(holding.join("data/save"), b"updated").unwrap();
+                fs::write(destination.join("data/uncopied"), b"new").unwrap();
+            } else {
+                fs::write(destination.join("data/save"), b"changed").unwrap();
+            }
+            let error = finish_copy(
+                &source,
+                &holding,
+                &destination,
+                &expected,
+                &staged,
+                Some(&manifest),
+                "en",
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(source.to_str().unwrap()));
+            assert!(error.to_string().contains(destination.to_str().unwrap()));
+            assert!(!holding.exists());
+            if edit_source {
+                assert_eq!(fs::read(source.join("data/save")).unwrap(), b"updated");
+                assert_eq!(fs::read(destination.join("data/uncopied")).unwrap(), b"new");
+            } else {
+                assert_eq!(fs::read(source.join("data/save")).unwrap(), b"initial");
+                assert_eq!(fs::read(destination.join("data/save")).unwrap(), b"changed");
+            }
+        }
+    }
+
+    #[test]
+    fn final_copy_check_reads_actual_bytes_even_if_metadata_matches() {
+        let from = tempfile::tempdir().unwrap();
+        let to = other_device();
+        let source = from.path().join("file");
+        let holding = from.path().join(".original.part");
+        let destination = to.path().join("file");
+        fs::write(&source, b"original").unwrap();
+        let expected = Snapshot::read(&source).unwrap();
+        fs::write(&destination, b"modified").unwrap();
+        // Simulate a bad write reported as successful before metadata was saved.
+        let staged = Snapshot {
+            stamp: Stamp::of(&fs::metadata(&destination).unwrap()),
+            ..expected.clone()
+        };
+        rename_noreplace(&source, &holding).unwrap();
+        finish_copy(
+            &source,
+            &holding,
+            &destination,
+            &expected,
+            &staged,
+            None,
+            "en",
+        )
+        .unwrap_err();
+        assert_eq!(fs::read(source).unwrap(), b"original");
+        assert_eq!(fs::read(destination).unwrap(), b"modified");
+    }
+
+    #[test]
+    fn cleanup_preserves_new_files_in_the_held_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let holding = temp.path().join("held");
+        let copy = temp.path().join("copy");
+        for folder in [&holding, &copy] {
+            fs::create_dir_all(folder.join("data")).unwrap();
+            fs::write(folder.join("data/save"), b"initial").unwrap();
+        }
+        let originals = payload::tree_manifest(&holding).unwrap();
+        let saved = payload::tree_manifest(&copy).unwrap();
+        fs::write(holding.join("data/extra"), b"new entry").unwrap();
+        assert!(originals.remove_copied(&holding, &copy, &saved).is_err());
+        assert_eq!(fs::read(holding.join("data/extra")).unwrap(), b"new entry");
+        assert_eq!(fs::read(holding.join("data/save")).unwrap(), b"initial");
+        assert_eq!(fs::read(copy.join("data/save")).unwrap(), b"initial");
+    }
 }

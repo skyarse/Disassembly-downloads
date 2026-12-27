@@ -1,26 +1,28 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+use fs2::FileExt;
 use serde_json::json;
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
             fs::PermissionsExt,
             net::{UnixListener, UnixStream},
+            process::CommandExt,
         },
     },
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_FRAME_SIZE: usize = 256 * 1024;
-const MAX_RESPONSE_SIZE: usize = 900 * 1024;
 const MAX_CONCURRENT_IPC: usize = 16;
 
 struct ActiveGuard(Arc<AtomicUsize>);
@@ -43,9 +45,13 @@ fn handle_connection(
     let Ok(payload) = read_frame(&mut stream) else {
         return;
     };
-    let (reply, recorded, open_app) = crate::browser_bridge::handle_frame(&payload);
-    if open_app {
-        let _ = ui_results.send(r#"{"ipc_action":"show"}"#.to_string());
+    let (mut reply, recorded, open_app) = crate::browser_bridge::handle_frame(&payload);
+    if open_app
+        && ui_results
+            .send(r#"{"ipc_action":"show"}"#.to_string())
+            .is_err()
+    {
+        reply = json!({"ok": false, "message": open_error()});
     }
     if recorded {
         if let Ok(guard) = engine_commands.lock() {
@@ -63,7 +69,7 @@ fn reject_busy(mut stream: UnixStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let reply = json!({
         "ok": false,
-        "message": "Sortbox is busy, please try again",
+        "message": "SortBox is busy, please try again",
     });
     if let Ok(encoded) = serde_json::to_vec(&reply) {
         let _ = write_frame(&mut stream, &encoded);
@@ -151,7 +157,7 @@ fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
 
 fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
     let mut bytes = payload.to_vec();
-    if bytes.len() > MAX_RESPONSE_SIZE {
+    if bytes.len() > crate::browser_bridge::MAX_RESPONSE_SIZE {
         bytes = serde_json::to_vec(&json!({
             "ok": false,
             "message": "Response exceeded native messaging size limit",
@@ -167,24 +173,75 @@ pub fn try_show_running() -> bool {
     let Some(path) = default_socket_path() else {
         return false;
     };
-    try_show_at(&path)
+    try_show_at(&path).unwrap_or(false)
 }
 
-fn try_show_at(path: &Path) -> bool {
-    let Ok(mut stream) = UnixStream::connect(path) else {
-        return false;
+fn try_show_at(path: &Path) -> Result<bool> {
+    let mut stream = match UnixStream::connect(path) {
+        Ok(stream) => stream,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            return Ok(false)
+        }
+        Err(e) => return Err(e.into()),
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    ensure!(verify_peer_uid(&stream), "Unexpected IPC peer");
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let payload = br#"{"action":"open_app"}"#;
-    if write_frame(&mut stream, payload).is_err() {
-        return false;
-    }
-    let Ok(reply) = read_frame(&mut stream) else {
-        return false;
+    write_frame(&mut stream, payload)?;
+    let reply: serde_json::Value = serde_json::from_slice(&read_frame(&mut stream)?)?;
+    ensure!(reply["ok"] == true, "IPC show request rejected");
+    Ok(true)
+}
+
+fn open_error() -> String {
+    crate::i18n::text(crate::i18n::configured_language(), "err.open_app")
+}
+
+pub(crate) fn show_or_launch(state: &Path, executable: &Path) -> Result<()> {
+    let path = socket_path_in(state);
+    fs::create_dir_all(state)?;
+    // Serialize cold starts from concurrent native hosts without locking the engine out.
+    let directory = fs::File::open(state)?;
+    let launch = match directory.try_lock_exclusive() {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+        Err(e) => return Err(e.into()),
     };
-    serde_json::from_slice::<serde_json::Value>(&reply)
-        .is_ok_and(|value| value.get("ok") == Some(&json!(true)))
+    if try_show_at(&path)? {
+        return Ok(());
+    }
+    let mut child = if launch {
+        ensure!(executable.is_absolute(), "Invalid application path");
+        // Start a fresh AppImage or the current native / Flatpak binary. The browser
+        // closes the messaging pipes and may terminate the host's whole process group.
+        Some(
+            crate::core::host_command(executable.to_str().context("Invalid application path")?)
+                .env_remove("APPDIR")
+                .env_remove("APPIMAGE")
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        )
+    } else {
+        None
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if try_show_at(&path)? {
+            return Ok(());
+        }
+        if let Some(process) = child.as_mut() {
+            ensure!(
+                process.try_wait()?.is_none(),
+                "Application exited before startup"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("Timed out waiting for the application")
 }
 
 pub struct DaemonIpc {
@@ -267,10 +324,26 @@ mod tests {
         {
             let _ipc = DaemonIpc::start(temp.path(), ui_tx, shared_tx).unwrap();
             assert!(sock_path.exists());
-            assert!(try_show_at(&sock_path));
+            assert!(try_show_at(&sock_path).unwrap());
             let msg = ui_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(msg, r#"{"ipc_action":"show"}"#);
+            show_or_launch(temp.path(), &temp.path().join("missing")).unwrap();
+            assert_eq!(ui_rx.recv_timeout(Duration::from_secs(2)).unwrap(), msg);
+            drop(ui_rx);
+            assert!(try_show_at(&sock_path).is_err());
         }
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn closed_app_cannot_report_success_without_a_running_window_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        assert!(show_or_launch(temp.path(), &missing).is_err());
+        let app = temp.path().join("mock");
+        fs::write(&app, "#!/bin/sh\necho started > \"$0.log\"\nexit 0\n").unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(show_or_launch(temp.path(), &app).is_err());
+        assert!(temp.path().join("mock.log").is_file());
     }
 }

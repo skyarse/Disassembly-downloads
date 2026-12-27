@@ -19,7 +19,9 @@ inline std::unique_ptr<QGuiApplication> create_application(rust::Vec<rust::Strin
     auto app = std::make_unique<QApplication>(argc, argv.data());
     app->setQuitOnLastWindowClosed(false);
     QGuiApplication::setDesktopFileName(QStringLiteral("net.skyarse.DownloadsTriage"));
-    QGuiApplication::setApplicationDisplayName(QString::fromUtf8(display_name.data(), static_cast<qsizetype>(display_name.size())));
+    const auto name = QString::fromUtf8(display_name.data(), static_cast<qsizetype>(display_name.size()));
+    QCoreApplication::setApplicationName(name);
+    QGuiApplication::setApplicationDisplayName(name);
     QCoreApplication::setApplicationVersion(QString::fromUtf8(version.data(), static_cast<qsizetype>(version.size())));
     app->setWindowIcon(QIcon(QStringLiteral(":/icons/app.svg")));
     return app;

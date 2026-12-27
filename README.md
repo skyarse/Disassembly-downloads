@@ -1,4 +1,4 @@
-# Sortbox
+# SortBox
 
 Local desktop application for reviewing and sorting downloaded files on Fedora KDE Plasma (Wayland). Built with a Rust engine and a Qt 6 / QML interface via CXX-Qt; runs completely offline with JSON settings and a SQLite history journal.
 
@@ -54,8 +54,8 @@ Open **Settings → Download sources**, enable browser integration, and click **
 
 What it provides (all stored locally; private/incognito downloads are ignored):
 
-- **Browser → Dolphin:** Click the extension icon on any tab (including the new-tab page) in Firefox, Chrome, Chromium, Brave, Vivaldi, Edge, LibreWolf, Floorp, or Zen (host or Flatpak) to see downloads from the current page and **Recent downloads** across sites, filter by name, folder, or site, hide entries (`×`) or restore hidden ones, open the original page (`↗`), jump into the app, and reveal files with **In Dolphin** via `org.freedesktop.FileManager1.ShowItems` even after Sortbox moves them to another folder or drive.
-- **Dolphin → Browser & KDE xattr:** Right-click any tracked file in Dolphin and choose **Open Download Page** or **Open File Download Link**. Sortbox also writes `user.xdg.origin.url` / `user.xdg.referrer.url` extended attributes so download origins remain visible in Dolphin's Information panel and survive manual moves.
+- **Browser → Dolphin:** Click the extension icon on any tab (including the new-tab page) in Firefox, Chrome, Chromium, Brave, Vivaldi, Edge, LibreWolf, Floorp, or Zen (host or Flatpak) to see downloads from the current page and **Recent downloads** across sites, filter by name, folder, or site, hide entries (`×`) or restore hidden ones, open the original page (`↗`), jump into the app, and reveal files with **In Dolphin** via `org.freedesktop.FileManager1.ShowItems` even after SortBox moves them to another folder or drive.
+- **Dolphin → Browser & KDE xattr:** Right-click any tracked file in Dolphin and choose **Open Download Page** or **Open File Download Link**. SortBox also writes `user.xdg.origin.url` / `user.xdg.referrer.url` extended attributes so download origins remain visible in Dolphin's Information panel and survive manual moves.
 - **Numeric download renaming:** Optionally rename files with numeric IDs (such as `_133337474.mp4`) from the saved source page title when sorting (and automatically on completion in automatic mode). On AnimeVost mirrors (`animevost.org` / `*.vost.pw`), a local content script detects the season and episode (including `frame5.php` HD download links) and formats names as `Title — 4 сезон 01 серия.mp4`.
 - **In-app source visibility & local IPC daemon:** The queue displays the download source host with a button to open the original page, and sorting rules/exclusions can filter by source domain. While the app runs in the tray, a local Unix IPC socket handles browser requests instantly (avoiding AppImage extraction overhead in Flatpak Firefox) and raises the existing window on relaunch.
 
@@ -63,11 +63,19 @@ When you move the AppImage, launching the moved AppImage repairs the browser bri
 
 ## Settings and Data Paths
 
+SortBox keeps the existing Flatpak ID, release filenames, browser extension IDs, and `downloads-triage` data paths for compatibility. When updating the same installation, leave the settings and history in place.
+
 - Settings: `$XDG_CONFIG_HOME/downloads-triage/settings.json` (typically `~/.config/downloads-triage/settings.json`).
 - History journal: `$XDG_DATA_HOME/downloads-triage/history.sqlite3` (typically `~/.local/share/downloads-triage/history.sqlite3`).
 - Download origins database: `$XDG_DATA_HOME/downloads-triage/download-origins.sqlite3`.
 - Settings export requires a new filename and never overwrites existing files. Import validates the JSON before replacing settings and resets sorting to manual mode.
 - To back up history, quit the app from the tray and copy the entire data directory.
+
+## Interrupted transfers and disconnected drives
+
+The `dev` build checks the contents of a cross-drive copy before removing the original. If the check fails, inspect both paths in History, including any hidden `.part` file or folder, before retrying. Keep both versions until you have verified which files you need. A drive that cannot safely rename files without overwriting an existing name will stop the transfer.
+
+If a watched folder is replaced while a drive is disconnected, SortBox pauses that folder and keeps its deferred and restored items. Reconnect the original drive to resume. To intentionally watch a different folder at the same path, remove the old folder from Settings and save before adding the replacement. For the main folder, select a different folder and save first.
 
 ## License
 

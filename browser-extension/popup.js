@@ -1,4 +1,5 @@
 const api = globalThis.browser ?? globalThis.chrome;
+const appName = api.i18n.getMessage("extName");
 const host = "net.skyarse.downloads_triage";
 const summary = document.getElementById("summary");
 const openAppButton = document.getElementById("open-app");
@@ -21,12 +22,11 @@ const animevostHostRe = /(?:^|\.)(?:animevost\.org|vost\.pw)$/i;
 const cacheKey = "popup_cache_v1";
 const messages = {
     en: {
-        title: "Sortbox",
         checking: "Checking downloads…",
         badReply: "The app returned an unexpected response.",
         requestFailed: "The app could not complete the request.",
-        repairHint: "Click \"Repair browser connection\" in Sortbox settings.",
-        connectTitle: "Could not reach Sortbox",
+        repairHint: `Click "Repair browser connection" in ${appName} settings.`,
+        connectTitle: `Could not reach ${appName}`,
         browserPrefix: "Browser: ",
         listTitle: "Could not load downloads",
         fromThisPage: "From this page",
@@ -46,12 +46,11 @@ const messages = {
         removedGone: "File was deleted or moved outside watched folders.",
     },
     ru: {
-        title: "Sortbox",
         checking: "Ищем загрузки…",
         badReply: "Приложение вернуло непонятный ответ.",
         requestFailed: "Приложение не смогло выполнить запрос.",
         repairHint: "В настройках приложения нажмите «Восстановить связь с браузером».",
-        connectTitle: "Не удалось связаться с Sortbox",
+        connectTitle: `Не удалось связаться с ${appName}`,
         browserPrefix: "Браузер: ",
         listTitle: "Не удалось получить список загрузок",
         fromThisPage: "С этой страницы",
@@ -286,8 +285,7 @@ function createRow(file, showSourceButton) {
         showMessage();
         try {
             await request({ action: "forget_download", id: file.id });
-            state.hiddenCount += 1;
-            removeFileById(file.id);
+            await load(state.page);
         } catch (error) {
             describeError(error, false);
             forgetBtn.disabled = false;
@@ -349,7 +347,7 @@ function renderState() {
     } else if (!visiblePage.length && !visibleRecent.length) {
         summary.textContent = t("noMatches");
     } else {
-        summary.textContent = t("title");
+        summary.textContent = appName;
     }
 
     if (footer && restoreButton) {
@@ -385,7 +383,8 @@ async function checkSitePermission(page) {
 function applyResult(page, result) {
     state.connected = true;
     state.page = page;
-    state.pageFiles = (result.files || []).filter(file => file.available !== false);
+    state.pageFiles = (result.files || []).filter(file => file.available !== false)
+        .map(file => file.page ? file : { ...file, page });
     state.recentFiles = (result.recent || []).filter(file => file.available !== false);
     state.hiddenCount = Number.isInteger(result.hidden_count) && result.hidden_count > 0
         ? result.hidden_count
@@ -407,15 +406,20 @@ async function syncBackgroundStatus() {
     } catch {}
 }
 
-async function load(page) {
+async function getDownloads(page) {
     const query = { action: "list_downloads", page };
     let result = await request(query);
     const hasLegacy = Boolean(page && result.legacy_urls?.length);
-    if (!hasLegacy) {
-        applyResult(page, result);
-    } else {
+    if (hasLegacy) {
         const wanted = new Set(result.legacy_urls);
-        const downloads = await api.downloads.search({ state: "complete" });
+        let cursor = result.legacy_before;
+        while (Number.isSafeInteger(cursor) && cursor > 0) {
+            const older = await request({ ...query, legacy_before: cursor });
+            for (const url of older.legacy_urls || []) wanted.add(url);
+            if (!(older.legacy_before < cursor)) break;
+            cursor = older.legacy_before;
+        }
+        const downloads = await api.downloads.search({ state: "complete", limit: 0 });
         const candidates = [];
         for (const item of downloads) {
             if (item.incognito || !item.filename?.startsWith("/")) continue;
@@ -441,7 +445,21 @@ async function load(page) {
             length += size;
         }
         if (batch.length) result = await request({ ...query, candidates: batch });
+    }
+    return result;
+}
+
+let loadSequence = 0;
+async function load(page) {
+    // A cached row can be hidden while the initial list is still loading.
+    const sequence = ++loadSequence;
+    try {
+        const result = await getDownloads(page);
+        if (sequence !== loadSequence) return;
         applyResult(page, result);
+    } catch (error) {
+        if (sequence !== loadSequence) return;
+        throw error;
     }
     await Promise.allSettled([
         syncBackgroundStatus(),
@@ -451,7 +469,7 @@ async function load(page) {
 
 async function start() {
     if (document.documentElement) document.documentElement.lang = currentLanguage();
-    if (typeof document.title === "string") document.title = t("title");
+    if (typeof document.title === "string") document.title = appName;
     summary.textContent = t("checking");
     if (filterInput) {
         filterInput.addEventListener("input", () => {
@@ -462,6 +480,7 @@ async function start() {
     if (openAppButton) {
         openAppButton.addEventListener("click", async () => {
             openAppButton.disabled = true;
+            showMessage();
             try {
                 await request({ action: "open_app" });
             } catch (error) {

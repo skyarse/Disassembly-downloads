@@ -182,7 +182,11 @@ TRAY_SETTINGS
     wait_for() {
         for ((attempt=0; attempt<100; attempt++)); do
             if "$@"; then return; fi
-            if ! kill -0 "$smoke_pid" 2>/dev/null; then break; fi
+            if ! kill -0 "$smoke_pid" 2>/dev/null; then
+                # The last window can finish between checking its log and checking the PID.
+                if "$@"; then return; fi
+                break
+            fi
             sleep 1
         done
         cat "$smoke_root/lifecycle.log"
@@ -204,6 +208,8 @@ TRAY_SETTINGS
     record_memory closed
     activate_tray
     wait_for rg -q TRAY_REOPENED_WITH_HISTORY "$smoke_root/lifecycle.log"
+    activate_tray
+    wait_for rg -q 'TRAY_WINDOW_UNLOADED 11$' "$smoke_root/lifecycle.log"
     wait "$smoke_pid"
     smoke_pid=""
     cat "$smoke_root/lifecycle.log"

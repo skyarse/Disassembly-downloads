@@ -1,4 +1,5 @@
 const api = globalThis.browser ?? globalThis.chrome;
+const appName = api.i18n.getMessage("extName");
 const host = "net.skyarse.downloads_triage";
 const memoryPending = new Map();
 const memoryPageMeta = new Map();
@@ -10,7 +11,6 @@ const lastErrorKey = "last_error";
 const maxStoredTabs = 100;
 const maxSessionEntries = 100;
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
-const videoExtensions = new Set(["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv"]);
 const multiPartSuffixes = new Set([
     "co.uk", "org.uk", "ac.uk", "gov.uk",
     "com.au", "net.au", "org.au",
@@ -35,14 +35,12 @@ const RU_ORDINALS = {
 const ROMAN = { II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
 const messages = {
     en: {
-        title: "Sortbox",
         notSaved: "Download source was not saved.",
-        enableIntegration: "Enable browser integration in Sortbox settings.",
+        enableIntegration: `Enable browser integration in ${appName} settings.`,
     },
     ru: {
-        title: "Sortbox",
         notSaved: "Источник загрузки не сохранён.",
-        enableIntegration: "Включите интеграцию в настройках Sortbox.",
+        enableIntegration: `Включите интеграцию в настройках ${appName}.`,
     },
 };
 
@@ -106,13 +104,6 @@ function isEmbeddedReferrer(url) {
         /(?:^|\/)(?:frame\d*|iframe\d*|embed|player|widget)(?:[./_-]|$)/.test(path)
         || url.searchParams.has("play")
     );
-}
-
-function isVideoFilename(filename) {
-    const base = String(filename || "").split("/").pop() || "";
-    const dot = base.lastIndexOf(".");
-    if (dot <= 0) return false;
-    return videoExtensions.has(base.slice(dot + 1).toLowerCase());
 }
 
 function cleanTabTitle(raw) {
@@ -453,27 +444,28 @@ function sanitizeIdMap(raw) {
     return out;
 }
 
+const qualityPrefix = "[_-]*(?:(?:(?:240|360|480|540|720|1080|1440|2160)p?|sd|hd|fhd|uhd)[_-]+)*";
+const videoExtension = /\.(?:mp4|mkv|webm|avi|mov|m4v|ts|mpg|flv|wmv|m3u8)$/i;
+const downloadStem = new RegExp(`^${qualityPrefix}(\\d{5,})(?:\\s*\\(\\d+\\))?$`, "i");
+
+function videoIdFromName(name) {
+    return name.trim().replace(videoExtension, "").match(downloadStem)?.[1] || "";
+}
+
+function videoIdFromUrl(url) {
+    if (typeof url !== "string" || /^blob:/i.test(url)) return "";
+    return videoIdFromName(url.split(/[?#]/, 1)[0].split("/").pop());
+}
+
 function extractDownloadVideoId(item) {
+    const name = String(item?.filename || "").split("/").pop().trim();
+    // A poster can share a numeric ID or a player referrer with a video.
+    if (name.includes(".") && !videoExtension.test(name)) return "";
     if (typeof item?.referrer === "string") {
         const match = item.referrer.match(/[?&]play=(\d{5,})(?:[&#]|$)/);
         if (match) return match[1];
     }
-    if (typeof item?.filename === "string") {
-        const base = item.filename.split("/").pop() || "";
-        const match = base.match(
-            /^[_-]?(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?(\d{5,})(?:\s*\(\d+\))?(?:\.[^.]+)?$/i
-        );
-        if (match) return match[1];
-    }
-    for (const candidate of [item?.url, item?.finalUrl]) {
-        if (typeof candidate === "string") {
-            const match = candidate.match(
-                /\/[_-]?(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?(\d{5,})(?:\.[a-z0-9]+)?(?:[?#]|$)/i
-            );
-            if (match) return match[1];
-        }
-    }
-    return "";
+    return videoIdFromName(name) || videoIdFromUrl(item?.url) || videoIdFromUrl(item?.finalUrl);
 }
 
 function hasSpecificPageReferrer(item) {
@@ -594,7 +586,7 @@ async function resolveTitle(page, item, tabs) {
     if (!page) return "";
     const meta = await readPageMeta(page);
     const videoId = extractDownloadVideoId(item);
-    const isVideo = isVideoFilename(item?.filename);
+    const isVideo = videoExtension.test(item?.filename);
     const mappedPlayId = (videoId && meta?.idToPlay?.[videoId]) || "";
     const matchedEpisode =
         (videoId && meta?.episodesById?.[videoId])
@@ -638,7 +630,7 @@ async function status(error = "") {
         } catch {}
     }
     await api.action.setBadgeText({ text: error ? "!" : "" });
-    await api.action.setTitle({ title: error || t("title") });
+    await api.action.setTitle({ title: error || appName });
 }
 
 if (api.runtime?.onMessage?.addListener) {

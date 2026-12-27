@@ -6,6 +6,15 @@ const { runInNewContext } = require("node:vm");
 
 const background = readFileSync("browser-extension/background.js", "utf8");
 
+function browserI18n(locale) {
+    const language = locale.startsWith("ru") ? "ru" : "en";
+    const messages = JSON.parse(readFileSync(`browser-extension/_locales/${language}/messages.json`, "utf8"));
+    return {
+        getUILanguage: () => locale,
+        getMessage: key => messages[key]?.message || "",
+    };
+}
+
 function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US", sessionStore = null) {
     let onChanged;
     let onCreated;
@@ -15,7 +24,7 @@ function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US
         ? tabsInput
         : () => (Array.isArray(tabsInput) ? tabsInput : (tabsInput ? [tabsInput] : []));
     const api = {
-        i18n: { getUILanguage: () => locale },
+        i18n: browserI18n(locale),
         downloads: {
             onCreated: { addListener: callback => { onCreated = callback; } },
             onChanged: { addListener: callback => { onChanged = callback; } },
@@ -42,8 +51,9 @@ function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US
             },
         };
     }
-    runInNewContext(background, { [browser]: api, URL });
-    return { handler: onChanged, onCreated, onMessage, badges };
+    const context = { [browser]: api, URL };
+    runInNewContext(background, context);
+    return { handler: onChanged, onCreated, onMessage, badges, extractVideoId: context.extractDownloadVideoId };
 }
 
 test("sends the original page, download URL and destination only after completion", async () => {
@@ -231,6 +241,16 @@ test("browser manifests agree with the native messaging allowlist and locale cat
         .digest("hex").slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
     assert.ok(bridge.includes('"' + chromiumId + '"'));
     assert.ok(bridge.includes('"' + firefox.browser_specific_settings.gecko.id + '"'));
+    for (const manifest of [firefox, chromium]) {
+        assert.equal(manifest.name, "__MSG_extName__");
+        assert.equal(manifest.action.default_title, manifest.name);
+    }
+    for (const lang of ["en", "ru"]) {
+        const desktop = JSON.parse(readFileSync(`locales/${lang}.json`, "utf8"));
+        assert.equal(desktop["app.name"], "SortBox");
+        assert.ok(desktop["settings.origins_rename_hint"].includes(" — 2 сезон 06 серия.mp4"));
+        assert.equal(browserI18n(lang).getMessage("extName"), desktop["app.name"]);
+    }
     assert.equal(firefox.version, chromium.version);
     assert.equal(
         firefox.browser_specific_settings.gecko.update_url,
@@ -294,13 +314,13 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
     };
     const openedTabs = [];
     const api = {
-        i18n: { getUILanguage: () => locale },
+        i18n: browserI18n(locale),
         tabs: {
             query: async () => [{ url }],
             create: async opts => { openedTabs.push(opts.url); },
         },
         runtime: { sendNativeMessage },
-        downloads: { search: async () => downloads },
+        downloads: { search: async ({ limit = 1000 }) => limit ? downloads.slice(0, limit) : downloads },
     };
     if (sessionStore) {
         api.storage = {
@@ -342,7 +362,7 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         {
             globalName: "browser",
             locale: "en-US",
-            title: "Sortbox",
+            title: "SortBox",
             pageHeading: "From this page",
             recentHeading: "Recent downloads",
             show: "In Dolphin",
@@ -350,7 +370,7 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         {
             globalName: "chrome",
             locale: "ru-RU",
-            title: "Sortbox",
+            title: "SortBox",
             pageHeading: "С этой страницы",
             recentHeading: "Недавние загрузки",
             show: "В Dolphin",
@@ -358,18 +378,24 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
     ];
     for (const item of cases) {
         const requests = [];
+        let hidden = false;
         const ui = await openPopup(tabUrl, async (host, request) => {
             assert.equal(host, "net.skyarse.downloads_triage");
             requests.push({ ...request });
             if (request.action === "show_download") return { ok: true, available: false };
+            if (request.action === "forget_download" || request.action === "restore_hidden") {
+                hidden = request.action === "forget_download";
+                return { ok: true };
+            }
             return {
                 ok: true,
                 legacy_urls: [],
+                hidden_count: hidden ? 2 : 0,
                 files: [
                     { id: 1, name: "available.zip", folder: "Archives", page, available: true },
                     { id: 2, name: "deleted.zip", folder: "Archives", page, available: false },
                 ],
-                recent: [
+                recent: hidden ? [] : [
                     { id: 1, name: "available.zip", folder: "Archives", page, available: true },
                     {
                         id: 3,
@@ -398,14 +424,17 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         await recentRow.children[1].children[2].click();
         assert.equal(ui.recent.children.length, 0);
         assert.equal(ui.footer.hidden, false);
+        assert.match(ui.restoreButton.textContent, /\(2\)$/);
         await ui.restoreButton.click();
         assert.equal(ui.recent.children.length, 1);
+        assert.equal(ui.footer.hidden, true);
         await pageRow.children[1].children[0].click();
         assert.equal(ui.files.children.length, 0);
         assert.equal(ui.pageSection.hidden, true);
         assert.deepEqual(requests, [
             { action: "list_downloads", page },
             { action: "forget_download", id: 3 },
+            { action: "list_downloads", page },
             { action: "restore_hidden" },
             { action: "list_downloads", page },
             { action: "show_download", page, id: 1 },
@@ -447,7 +476,10 @@ test("popup uses browser history for legacy paths and separates host failures", 
     const page = "https://site.test/legacy";
     const direct = "https://files.test/file.zip";
     const ui = await openPopup(page, async (_, request) => {
-        if (!request.candidates) return { ok: true, files: [], recent: [], legacy_urls: [direct] };
+        if (request.legacy_before === 2) return { ok: true, legacy_urls: [direct] };
+        if (!request.candidates) return {
+            ok: true, files: [], recent: [], legacy_urls: ["https://files.test/missing.zip"], legacy_before: 2,
+        };
         assert.deepEqual(JSON.parse(JSON.stringify(request.candidates)), [
             { path: "/mnt/old/file.zip", url: direct },
         ]);
@@ -458,15 +490,18 @@ test("popup uses browser history for legacy paths and separates host failures", 
             legacy_urls: [],
         };
     }, [
+        ...Array.from({ length: 1000 }, (_, i) => ({
+            filename: `/mnt/unrelated/${i}.zip`, url: `https://other.test/${i}.zip`,
+        })),
         { filename: "/mnt/old/file.zip", url: direct },
         { filename: "/mnt/private/file.zip", url: direct, incognito: true },
         { filename: "/mnt/unrelated/file.zip", url: "https://other.test/file.zip" },
     ]);
-    assert.equal(ui.summary.textContent, "Sortbox");
+    assert.equal(ui.summary.textContent, "SortBox");
     assert.equal(ui.files.children[0].children[0].children[0].textContent, "file.zip");
 
     const failed = await openPopup(page, async () => { throw new Error("host missing"); });
-    assert.equal(failed.summary.textContent, "Could not reach Sortbox");
+    assert.equal(failed.summary.textContent, "Could not reach SortBox");
     assert.equal(failed.files.children.length, 0);
     assert.match(failed.message.textContent, /host missing/);
 
@@ -658,6 +693,93 @@ test("animevost content script parses Cyrillic episodes, unicode escapes, season
     assert.equal(frameSent.length, 2);
     assert.equal(frameSent[1].downloadIds[0], "777666555");
     assert.ok(!frameSent[1].downloadIds.includes("98765432"));
+    frameClick({
+        target: {
+            closest: () => makeEl("Обложка", { href: "https://cdn.example/123451234.mp4.jpg?d=1" }),
+        },
+    });
+    assert.ok(!frameSent.at(-1).downloadIds.includes("123451234"));
+});
+
+function frameMedia(attributes, script = "") {
+    const animevost = readFileSync("browser-extension/animevost.js", "utf8");
+    const messages = [];
+    const link = { getAttribute: name => attributes[name] || "" };
+    runInNewContext(animevost, {
+        top: {}, self: {},
+        browser: { runtime: { sendMessage: message => messages.push(message) } },
+        document: {
+            addEventListener() {},
+            querySelectorAll(selector) {
+                if (selector.includes("a[href]")) return [link];
+                if (selector === "script:not([src])") return [{ textContent: script }];
+                return [];
+            },
+        },
+        location: { href: "https://v14.vost.pw/frame5.php?play=100000" },
+        setTimeout() {},
+    });
+    return messages[0];
+}
+
+test("frame and background agree on repeated quality prefixes and copy suffixes", () => {
+    const { extractVideoId } = start("browser");
+    for (const [filename, id] of [
+        ...["mp4", "mkv", "webm", "avi", "MOV", "m4v", "ts", "mpg", "flv", "wmv", "m3u8"]
+            .map(ext => [`_hd_720_822595566.${ext}`, "822595566"]),
+        ["_720_822595566 (2).mp4", "822595566"],
+        ["--FHD__1080p-822595566.mp4", "822595566"],
+        ["_720_movie.mp4", ""],
+        ["2026_123456.mp4", ""],
+        ["_hd_720_822595566.jpg", ""],
+        ["822595566.mp4.jpg", ""],
+    ]) {
+        assert.equal(extractVideoId({ filename }), id, filename);
+        assert.deepEqual([...frameMedia({ download: filename }).downloadIds], id ? [id] : [], filename);
+    }
+    for (const [url, id] of [
+        ["https://cdn.example/_hd_720_822595566.mp4?d=1", "822595566"],
+        ["https://cdn.example/720/_hd_720_822595566.mov?d=1#fragment", "822595566"],
+        ["https://cdn.example/822595566.mp4.jpg?d=1", ""],
+        ["https://cdn.example/822595566.mp4x", ""],
+        ["https://cdn.example/poster.jpg?target=/822595566.mp4", ""],
+    ]) {
+        assert.equal(extractVideoId({ url }), id, url);
+        const expected = id ? [id] : [];
+        assert.deepEqual([...frameMedia({ href: url }).downloadIds], expected, url);
+        assert.deepEqual([...frameMedia({}, `const files = ["video HD","${url}"];`).downloadIds], expected, url);
+    }
+    assert.deepEqual([...frameMedia({ href: "https://cdn.example/822595566.mp4", download: "822595566.jpg" }).downloadIds], []);
+    assert.equal(extractVideoId({
+        filename: "/downloads/822595566.jpg",
+        referrer: "https://v14.vost.pw/frame5.php?play=822595566",
+        url: "https://cdn.example/822595566.mp4",
+    }), "");
+});
+
+test("a MOV download keeps the episode reported by its frame when the player advances", async () => {
+    const page = "https://v14.vost.pw/tip/tv/4056.html";
+    const download = "_hd_720_822595566.mov";
+    const sent = [];
+    const run = start("browser", {
+        id: 7,
+        filename: "/home/user/Downloads/" + download,
+        url: "blob:https://v14.vost.pw/00000000-1111-2222-3333-444444444444",
+    }, async (_, payload) => {
+        sent.push(payload);
+        return { ok: true };
+    }, [{ url: page, title: "Сериал", active: true, lastAccessed: 100 }]);
+    const send = message => new Promise(resolve =>
+        run.onMessage(message, { tab: { url: page, incognito: false } }, resolve));
+    await send({
+        type: "page_meta", url: page, title: "Сериал", season: 2,
+        episodesById: { "100000": "6 серия", "200000": "7 серия" },
+    });
+    await send(frameMedia({ download }));
+    await run.onCreated({ id: 7, incognito: false });
+    await send({ type: "frame_media", playId: "200000", downloadIds: ["822595567"] });
+    await run.handler({ id: 7, state: { current: "complete" } });
+    assert.equal(sent[0].title, "Сериал — 2 сезон 06 серия");
 });
 
 test("background maps frame5 HD download IDs to Russian season/episode format and supports Chrome MV3 sendResponse", async () => {
@@ -765,7 +887,7 @@ test("background maps frame5 HD download IDs to Russian season/episode format an
     const otherTab = "https://v14.vost.pw/tip/tv/4048-witch.html";
     const p2pRun = start("browser", {
         id: 7,
-        filename: "/home/user/Downloads/_720_822595566.mp4",
+        filename: "/home/user/Downloads/_hd_720_822595566.mp4",
         url: "blob:https://v14.vost.pw/00000000-1111-2222-3333-444444444444",
         referrer: "",
         fileSize: 302448871,
@@ -781,8 +903,8 @@ test("background maps frame5 HD download IDs to Russian season/episode format an
         url: ownerTab,
         title: "Рыцарь",
         season: 1,
-        episode: "26 серия",
-        episodesById: { "822595566": "26 серия" },
+        episode: "27 серия",
+        episodesById: { "822595566": "26 серия", "822595567": "27 серия" },
     }, { tab: { url: ownerTab, incognito: false } }, resolve));
     await new Promise(resolve => p2pRun.onMessage({
         type: "page_meta",
@@ -869,7 +991,7 @@ test("background keeps closed-tab specific referrer, avoids episode on images, a
         url: "https://v14.vost.pw/tip/tv/4056.html",
         title: "Аниме",
         episode: "7 серия",
-        episodesById: { "133337474": "7 серия" },
+        episodesById: { "123456": "7 серия" },
     }, { tab: { incognito: false } });
     await imgRun.onCreated({ id: 7, incognito: false });
     await imgRun.handler({ id: 7, state: { current: "complete" } });
@@ -885,7 +1007,10 @@ test("popup keeps filter input accessible when hiding drops total below 5 during
         available: true,
     }));
     const ui = await openPopup("about:newtab", async (_, request) => {
-        if (request.action === "forget_download") return { ok: true };
+        if (request.action === "forget_download") {
+            recent.splice(recent.findIndex(file => file.id === request.id), 1);
+            return { ok: true };
+        }
         return { ok: true, legacy_urls: [], files: [], recent, hidden_count: 0 };
     });
     assert.equal(ui.filter.hidden, false);
@@ -899,6 +1024,30 @@ test("popup keeps filter input accessible when hiding drops total below 5 during
     ui.filter.input();
     assert.equal(ui.recent.children.length, 4);
     assert.equal(ui.filter.hidden, true);
+});
+
+test("a stale list reply cannot bring back a second hidden download", async () => {
+    let releaseFirst;
+    const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+    const files = [1, 2, 3].map(id => ({ id, name: "file" + id, available: true }));
+    const hidden = new Set();
+    const ui = await openPopup("about:newtab", async (_, request) => {
+        if (request.action === "forget_download") {
+            hidden.add(request.id);
+            return { ok: true };
+        }
+        const reply = { ok: true, recent: files.filter(file => !hidden.has(file.id)), hidden_count: hidden.size };
+        if (hidden.size === 1) await firstPending;
+        return reply;
+    });
+    const first = ui.recent.children[0].children[1].children[1].click();
+    await new Promise(resolve => setImmediate(resolve));
+    await ui.recent.children[1].children[1].children[1].click();
+    releaseFirst();
+    await first;
+    assert.equal(ui.recent.children.length, 1);
+    assert.equal(ui.recent.children[0].children[0].children[0].textContent, "file3");
+    assert.match(ui.restoreButton.textContent, /\(2\)$/);
 });
 
 test("popup filters by source domain, offers retry on failure, and opens the desktop app", async () => {
@@ -936,6 +1085,20 @@ test("popup filters by source domain, offers retry on failure, and opens the des
     assert.deepEqual(actions, ["list_downloads", "list_downloads", "open_app"]);
 });
 
+test("popup displays a launch failure and clears it after a successful retry", async () => {
+    let running = false;
+    const ui = await openPopup("about:newtab", async (_, request) => {
+        if (request.action === "open_app" && !running) return { ok: false, message: "Failed to launch" };
+        return { ok: true };
+    });
+    await ui.openAppButton.click();
+    assert.equal(ui.message.textContent, "Failed to launch");
+    assert.equal(ui.openAppButton.disabled, false);
+    running = true;
+    await ui.openAppButton.click();
+    assert.equal(ui.message.hidden, true);
+});
+
 test("popup renders cached downloads immediately while refreshing from native host", async () => {
     const page = "https://v14.vost.pw/tip/tv/4056.html";
     const sessionStore = {
@@ -967,7 +1130,7 @@ test("popup renders cached downloads immediately while refreshing from native ho
         "restore-hidden": element(),
     };
     const api = {
-        i18n: { getUILanguage: () => "ru-RU" },
+        i18n: browserI18n("ru-RU"),
         tabs: { query: async () => [{ url: page }] },
         runtime: { sendNativeMessage: () => nativePending },
         downloads: { search: async () => [] },
