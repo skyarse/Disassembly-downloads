@@ -72,6 +72,8 @@ enum Query {
         candidates: Vec<reverse_download::Candidate>,
         #[serde(default)]
         legacy_before: Option<i64>,
+        #[serde(default)]
+        preview: bool,
     },
     ShowDownload {
         #[serde(default)]
@@ -704,9 +706,14 @@ fn handle(request: Request) -> Result<Value> {
             page,
             candidates,
             legacy_before,
+            preview,
         }) => {
-            let mut result =
-                serde_json::to_value(reverse_download::list(&page, &candidates, legacy_before)?)?;
+            let mut result = serde_json::to_value(reverse_download::list(
+                &page,
+                &candidates,
+                legacy_before,
+                preview,
+            )?)?;
             result["ok"] = json!(true);
             Ok(result)
         }

@@ -55,7 +55,7 @@ h2 {
     border-radius: 4px;
 }
 
-#status-bar {
+#status-bar:not([hidden]) {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -152,7 +152,7 @@ button:disabled {
     color: GrayText;
 }
 
-#footer {
+#footer:not([hidden]) {
     margin-top: 10px;
     padding-top: 8px;
     border-top: 1px solid color-mix(in srgb, CanvasText 12%, Canvas);

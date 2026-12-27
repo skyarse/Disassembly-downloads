@@ -23,6 +23,8 @@ const cacheKey = "popup_cache_v1";
 const messages = {
     en: {
         checking: "Checking downloads…",
+        verifying: "Checking files that may have changed…",
+        waiting: `${appName} is taking longer than usual. You can wait or retry.`,
         badReply: "The app returned an unexpected response.",
         requestFailed: "The app could not complete the request.",
         repairHint: `Click "Repair browser connection" in ${appName} settings.`,
@@ -47,6 +49,8 @@ const messages = {
     },
     ru: {
         checking: "Ищем загрузки…",
+        verifying: "Проверяем файлы, которые могли измениться…",
+        waiting: `${appName} долго отвечает. Можно подождать или повторить запрос.`,
         badReply: "Приложение вернуло непонятный ответ.",
         requestFailed: "Приложение не смогло выполнить запрос.",
         repairHint: "В настройках приложения нажмите «Восстановить связь с браузером».",
@@ -142,7 +146,7 @@ async function request(input) {
     return reply;
 }
 
-function describeError(error, title) {
+function describeError(error, title, offerRetry = title) {
     const detail = error?.message;
     if (title) {
         state.connected = false;
@@ -154,10 +158,10 @@ function describeError(error, title) {
     if (error instanceof ConnectionError) {
         const hint = t("repairHint");
         if (title) summary.textContent = t("connectTitle");
-        showMessage(detail ? hint + " " + t("browserPrefix") + detail : hint, title);
+        showMessage(detail ? hint + " " + t("browserPrefix") + detail : hint, offerRetry);
     } else {
         if (title) summary.textContent = t("listTitle");
-        showMessage(detail || t("requestFailed"), title);
+        showMessage(detail || t("requestFailed"), offerRetry);
     }
 }
 
@@ -393,24 +397,36 @@ function applyResult(page, result) {
     writePopupCache();
 }
 
-async function syncBackgroundStatus() {
+async function syncBackgroundStatus(sequence) {
     if (!api.runtime?.sendMessage) return;
     try {
         const [reply] = await Promise.all([
             Promise.resolve(api.runtime.sendMessage({ type: "get_last_error" })).catch(() => null),
             Promise.resolve(api.runtime.sendMessage({ type: "clear_badge" })).catch(() => null),
         ]);
-        if (reply?.error) {
+        if (reply?.error && sequence === loadSequence) {
             showMessage(reply.error, false);
         }
     } catch {}
 }
 
-async function getDownloads(page) {
+async function getDownloads(page, showPartial) {
     const query = { action: "list_downloads", page };
-    let result = await request(query);
+    let result;
+    try {
+        result = await request({ ...query, preview: true });
+    } catch (error) {
+        // Desktop versions through 0.3.8 reject unknown request fields.
+        if (error.message !== "data did not match any variant of untagged enum Request") throw error;
+        result = await request(query);
+    }
+    if (result.pending) {
+        if (!showPartial(result)) return result;
+        result = await request(query);
+    }
     const hasLegacy = Boolean(page && result.legacy_urls?.length);
     if (hasLegacy) {
+        if (!showPartial(result)) return result;
         const wanted = new Set(result.legacy_urls);
         let cursor = result.legacy_before;
         while (Number.isSafeInteger(cursor) && cursor > 0) {
@@ -453,18 +469,56 @@ let loadSequence = 0;
 async function load(page) {
     // A cached row can be hidden while the initial list is still loading.
     const sequence = ++loadSequence;
-    try {
-        const result = await getDownloads(page);
+    showMessage();
+    let partial = false;
+    let waiting = false;
+    const timer = setTimeout(() => {
         if (sequence !== loadSequence) return;
+        waiting = true;
+        if (!state.connected) summary.textContent = appName;
+        openAppButton.textContent = t("openApp");
+        openAppButton.hidden = false;
+        retryButton.disabled = false;
+        showMessage(t("waiting"), true);
+    }, 5000);
+    try {
+        const result = await getDownloads(page, preview => {
+            if (sequence !== loadSequence) return false;
+            partial = true;
+            applyResult(page, preview);
+            if (!state.pageFiles.length && !state.recentFiles.length) summary.textContent = appName;
+            if (!waiting) showMessage(t(preview.pending ? "verifying" : "checking"));
+            return true;
+        });
+        if (sequence !== loadSequence) return;
+        if (partial || waiting) showMessage();
         applyResult(page, result);
     } catch (error) {
         if (sequence !== loadSequence) return;
+        if (partial) {
+            showMessage(error.message || t("listTitle"), true);
+            return;
+        }
         throw error;
+    } finally {
+        clearTimeout(timer);
     }
-    await Promise.allSettled([
-        syncBackgroundStatus(),
-        checkSitePermission(page),
-    ]);
+    void syncBackgroundStatus(sequence);
+    void checkSitePermission(page);
+}
+
+async function initialValue(promise, fallback) {
+    let timer;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise(resolve => { timer = setTimeout(() => resolve(fallback), 1500); }),
+        ]);
+    } catch {
+        return fallback;
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function start() {
@@ -480,11 +534,11 @@ async function start() {
     if (openAppButton) {
         openAppButton.addEventListener("click", async () => {
             openAppButton.disabled = true;
-            showMessage();
+            if (retryButton.hidden) showMessage();
             try {
                 await request({ action: "open_app" });
             } catch (error) {
-                describeError(error, false);
+                describeError(error, false, !retryButton.hidden);
             } finally {
                 openAppButton.disabled = false;
             }
@@ -493,8 +547,7 @@ async function start() {
     if (retryButton) {
         retryButton.addEventListener("click", async () => {
             retryButton.disabled = true;
-            showMessage();
-            summary.textContent = t("checking");
+            if (!state.connected) summary.textContent = t("checking");
             try {
                 await load(state.page);
             } catch (error) {
@@ -520,8 +573,8 @@ async function start() {
     }
     try {
         const [[tab], cached] = await Promise.all([
-            api.tabs.query({ active: true, currentWindow: true }),
-            readPopupCache(),
+            initialValue(api.tabs.query({ active: true, currentWindow: true }), []),
+            initialValue(readPopupCache(), null),
         ]);
         const page = webAddress(tab?.url, true);
         state.page = page;
