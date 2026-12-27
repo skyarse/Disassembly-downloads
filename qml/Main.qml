@@ -97,7 +97,9 @@ ApplicationWindow {
         else rows.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")))
         return rows
     }
-    readonly property int readyVisibleCount: visibleQueueRows.filter(row => row.ready).length
+    readonly property var readyQueueRows: visibleQueueRows.filter(row => row.ready)
+    readonly property var selectedRows: readyQueueRows.filter(row => selected[row.id])
+    onReadyQueueRowsChanged: selected = keepValid(selected, readyQueueRows)
     readonly property int waitingCount: mode === "automatic" ? automaticCandidates.length : 0
     readonly property var automaticCandidates: (queueData || []).filter(isAutomaticCandidate)
     readonly property var historyRows: (historyData || []).filter(entry => {
@@ -155,15 +157,8 @@ ApplicationWindow {
         notice = appState.first_run ? tr("notice.first_run") : tr("notice.saved_locally")
     }
     function selectAllReady() {
-        let ready = visibleQueueRows.filter(row => row.ready)
-        if (!ready.length) return
-        let allSelected = ready.every(row => !!selected[row.id])
-        if (allSelected) {
-            selected = ({})
-            return
-        }
         let next = ({})
-        ready.forEach(row => { next[row.id] = true })
+        readyQueueRows.forEach(row => { next[row.id] = true })
         selected = next
     }
     function confirmDelete(label, actionFn) {
@@ -214,9 +209,9 @@ ApplicationWindow {
         return isNaN(date.getTime()) ? text + " UTC" : date.toLocaleString()
     }
     function keepValid(values, rows) {
-        let result = {}, ids = rows.map(row => row.id), changed = false
+        let result = {}, ids = new Set(rows.map(row => row.id)), changed = false
         Object.keys(values).forEach(id => {
-            if (ids.includes(id)) result[id] = values[id]
+            if (ids.has(id)) result[id] = values[id]
             else changed = true
         })
         return changed ? result : values
@@ -553,8 +548,6 @@ ApplicationWindow {
             if (!rootDirty || (response.operation === "save" && !response.error)) { rootField.text = response.config.root; rootDirty = false }
             themeChoice = response.config.theme || "system"
             languageChoice = response.config.language || "system"
-            let visibleQueue = (response.queue || []).filter(row => (response.config.mode || "manual") !== "automatic" || !isAutomaticCandidate(row))
-            selected = keepValid(selected, visibleQueue)
             destinations = keepValid(destinations, response.queue || [])
         }
         if (response.error) notice = response.error
@@ -654,7 +647,7 @@ ApplicationWindow {
             width: parent.width
             spacing: 16
             Copy { text: tr("dialog.trash.body"); wrapMode: Text.Wrap; Layout.fillWidth: true }
-            Tag { visible: trashRows.length > 0; text: tr("dialog.trash.count", {count: trashRows.length}); fill: window.accentWash; textColor: window.ink }
+            Tag { visible: trashRows.length > 0; text: tr("dialog.trash.count", {count: trashRows.reduce((n, row) => n + 1 + (row.companions || []).length, 0)}); fill: window.accentWash; textColor: window.ink }
             ScrollView {
                 implicitWidth: 0
                 contentWidth: availableWidth
@@ -665,7 +658,7 @@ ApplicationWindow {
                     id: trashPreview
                     readOnly: true
                     width: parent.width
-                    text: trashRows.map(row => row.name + ((row.companions || []).length ? " (+ " + row.companions.join(", ") + ")" : "")).join("\n")
+                    text: trashRows.map(row => row.path + ((row.companions || []).length ? " (+ " + row.companions.join(", ") + ")" : "")).join("\n")
                 }
             }
             RowLayout {
@@ -692,9 +685,9 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+4"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 3 }
     Shortcut { sequence: "Ctrl+5"; onActivated: if (!anyDialogOpen) tabs.currentIndex = 4 }
     Shortcut { sequence: "Ctrl+F"; onActivated: { if (anyDialogOpen) return; if (tabs.currentIndex === 0 && queueFilter.visible) queueFilter.forceActiveFocus(); else if (tabs.currentIndex === 3) historyFilter.forceActiveFocus() } }
-    Shortcut { sequence: "Ctrl+A"; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen) selectAllReady() }
+    Shortcut { sequence: "Ctrl+A"; enabled: tabs.currentIndex === 0 && !queueFilter.activeFocus && !busy && !anyDialogOpen; onActivated: selectAllReady() }
     Shortcut { sequence: "Escape"; onActivated: if (!anyDialogOpen && Object.keys(selected).length > 0) selected = ({}) }
-    Shortcut { sequence: "Delete"; onActivated: if (tabs.currentIndex === 0 && !busy && !anyDialogOpen && Object.keys(selected).length > 0) requestTrash(visibleQueueRows.filter(row => selected[row.id])) }
+    Shortcut { sequence: "Delete"; enabled: tabs.currentIndex === 0 && !queueFilter.activeFocus && !anyDialogOpen && trashSelected.enabled; onActivated: requestTrash(selectedRows) }
     Sheet {
         id: deleteConfirm
         title: tr("dialog.delete_confirm.title")
@@ -1028,17 +1021,21 @@ ApplicationWindow {
                             spacing: 8
                             ActionButton { text: tr("queue.refresh"); enabled: !busy; onClicked: send({op: "scan"}) }
                             ActionButton {
-                                text: Object.keys(selected).length > 0 ? tr("queue.clear_selection") : tr("queue.select_all")
-                                enabled: !busy && (Object.keys(selected).length > 0 || readyVisibleCount > 0)
-                                onClicked: selectAllReady()
+                                id: selectionButton
+                                text: selectedRows.length ? tr("queue.clear_selection") : tr("queue.select_all")
+                                enabled: !busy && readyQueueRows.length > 0
+                                onClicked: {
+                                    if (selectedRows.length) selected = ({})
+                                    else selectAllReady()
+                                }
                             }
                             ActionButton {
                                 text: (appState.deferred_count || 0) > 0 ? tr("queue.show_deferred_count", {count: appState.deferred_count}) : tr("queue.show_deferred")
                                 enabled: !busy && (appState.deferred_count || 0) > 0
                                 onClicked: send({op: "show_deferred"})
                             }
-                            ActionButton { text: tr("queue.trash_selected", {count: Object.keys(selected).length}); destructive: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: requestTrash(queueRows.filter(row => selected[row.id])) }
-                            ActionButton { text: tr("queue.move_selected", {count: Object.keys(selected).length}); primary: true; enabled: !busy && Object.keys(selected).length > 0; onClicked: confirmMove(queueRows.filter(row => selected[row.id])) }
+                            ActionButton { id: trashSelected; text: tr("queue.trash_selected", {count: selectedRows.length}); destructive: true; enabled: !busy && selectedRows.length > 0; onClicked: requestTrash(selectedRows) }
+                            ActionButton { text: tr("queue.move_selected", {count: selectedRows.length}); primary: true; enabled: !busy && selectedRows.length > 0; onClicked: confirmMove(selectedRows) }
                         }
                         Flow {
                             Layout.fillWidth: true
@@ -1046,9 +1043,9 @@ ApplicationWindow {
                             ActionButton { text: tr("queue.add_bundle"); enabled: !busy && !appState.first_run; onClicked: chooseFolder("directory", "") }
                             ActionButton {
                                 text: tr("queue.move_bundle")
-                                enabled: !busy && Object.keys(selected).length > 1
+                                enabled: !busy && selectedRows.length > 1
                                 onClicked: {
-                                    bundleRows = queueRows.filter(row => selected[row.id])
+                                    bundleRows = selectedRows
                                     if (bundleRows.length < 2) return
                                     if (bundleRows.some(row => row.source !== bundleRows[0].source)) { notice = tr("notice.same_source_bundle"); return }
                                     chooseFolder("bundle", "", bundleRows[0].source)
@@ -1281,7 +1278,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     visible: !!modelData.batch && historyRows.findIndex(entry => entry.batch === modelData.batch && entry.state === "moved") === index
                                     Small { text: tr("history.batch", {id: modelData.batch}); Layout.fillWidth: true }
-                                    ActionButton { text: tr("history.undo_batch"); enabled: !busy; onClicked: { undoRequest = {op: "undo_batch", id: modelData.batch}; undoDialog.undoCount = historyData.filter(entry => entry.batch === modelData.batch && entry.state === "moved").length; undoDialog.open() } }
+                                    ActionButton { text: tr("history.undo_batch"); enabled: !busy && modelData.batch_count > 0; onClicked: { undoRequest = {op: "undo_batch", id: modelData.batch}; undoDialog.undoCount = modelData.batch_count; undoDialog.open() } }
                                 }
                             }
                             ColumnLayout {
@@ -1595,6 +1592,17 @@ ApplicationWindow {
             if (stopping) {
                 if (mode !== "paused") { console.error("UI_SMOKE_FAILED pause_after_automation"); Qt.quit(); return }
                 if (afterAuto === 0) {
+                    if (readyQueueRows.length < 2) { console.error("UI_SMOKE_FAILED selection_fixture"); Qt.quit(); return }
+                    select(readyQueueRows[0], true)
+                    selectionButton.clicked()
+                    if (selectedRows.length) { console.error("UI_SMOKE_FAILED clear_partial_selection"); Qt.quit(); return }
+                    selectionButton.clicked()
+                    if (selectedRows.length !== readyQueueRows.length) { console.error("UI_SMOKE_FAILED select_all"); Qt.quit(); return }
+                    queueFilter.text = "existing.png"
+                    if (selectedRows.length !== 1 || selectedRows[0].name !== "existing.png") { console.error("UI_SMOKE_FAILED filter_selection"); Qt.quit(); return }
+                    queueFilter.text = "no-results"
+                    queueFilter.text = ""
+                    if (selectedRows.length || trashSelected.enabled) { console.error("UI_SMOKE_FAILED hidden_selection"); Qt.quit(); return }
                     confirmMove(queueRows.filter(row => row.name === "existing.png"))
                 } else if (afterAuto === 1) {
                     if (!moveConfirm.visible || !movePlan || !movePlan.entries[0].destination.endsWith("existing (2).png")) {
@@ -1604,7 +1612,7 @@ ApplicationWindow {
                     send({op: "apply_move", id: movePlan.id})
                 } else if (afterAuto === 2) {
                     let manualMove = appState.history.find(entry => basename(entry.source) === "existing.png" && entry.state === "moved")
-                    if (!manualMove || !manualMove.batch) { console.error("UI_SMOKE_FAILED manual_move"); Qt.quit(); return }
+                    if (!manualMove || !manualMove.batch || manualMove.batch_count !== 1) { console.error("UI_SMOKE_FAILED manual_move"); Qt.quit(); return }
                     send({op: "undo_batch", id: manualMove.batch})
                 } else {
                     if (!appState.history.some(entry => basename(entry.source) === "existing.png" && entry.state === "undone")) {

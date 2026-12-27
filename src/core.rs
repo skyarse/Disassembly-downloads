@@ -1,11 +1,12 @@
 use anyhow::{bail, ensure, Context, Result};
 use fs2::FileExt;
-use globset::GlobBuilder;
-use rusqlite::{params, Connection};
+use globset::{GlobBuilder, GlobMatcher};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::{Ref, RefCell},
     collections::{HashMap, HashSet},
     ffi::{CString, OsString},
     fs::{self, File, OpenOptions},
@@ -31,13 +32,15 @@ mod moves;
 mod payload;
 pub(crate) mod reverse_download;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
     pub extensions: Vec<String>,
     pub pattern: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub domain: String,
+    #[serde(skip)]
+    compiled: RefCell<Option<GlobMatcher>>,
 }
 impl Condition {
     #[cfg(test)]
@@ -78,12 +81,23 @@ impl Condition {
         }
         Ok(())
     }
-    fn glob(&self) -> Result<globset::GlobMatcher> {
-        Ok(GlobBuilder::new(&self.pattern)
-            .case_insensitive(true)
-            .literal_separator(true)
-            .build()?
-            .compile_matcher())
+    fn glob(&self) -> Result<Ref<'_, GlobMatcher>> {
+        if self
+            .compiled
+            .borrow()
+            .as_ref()
+            .is_none_or(|matcher| matcher.glob().glob() != self.pattern)
+        {
+            let matcher = GlobBuilder::new(&self.pattern)
+                .case_insensitive(true)
+                .literal_separator(true)
+                .build()?
+                .compile_matcher();
+            self.compiled.replace(Some(matcher));
+        }
+        Ok(Ref::map(self.compiled.borrow(), |compiled| {
+            compiled.as_ref().unwrap()
+        }))
     }
     pub fn matches(&self, path: &Path) -> bool {
         self.matches_with_origin(path, None)
@@ -100,17 +114,20 @@ impl Condition {
                         && name[start..].eq_ignore_ascii_case(extension)
                 })
             });
+        if !ext_ok {
+            return false;
+        }
         let name_ok = self.pattern.is_empty()
             || self
                 .glob()
                 .is_ok_and(|g| g.is_match(path.file_name().unwrap_or_default()));
-        let domain_ok = self.domain.is_empty()
-            || origin_host.is_some_and(|host| {
-                let target = self.domain.to_ascii_lowercase();
-                let host = host.to_ascii_lowercase();
-                host == target || host.ends_with(&format!(".{target}"))
-            });
-        ext_ok && name_ok && domain_ok
+        name_ok
+            && (self.domain.is_empty()
+                || origin_host.is_some_and(|host| {
+                    let target = self.domain.to_ascii_lowercase();
+                    let host = host.to_ascii_lowercase();
+                    host == target || host.ends_with(&format!(".{target}"))
+                }))
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,8 +268,7 @@ impl Config {
                             "webp".into(),
                             "avif".into(),
                         ],
-                        pattern: String::new(),
-                        domain: String::new(),
+                        ..Condition::default()
                     },
                     category_id: "pictures".into(),
                     action: "move".into(),
@@ -265,8 +281,7 @@ impl Config {
                     name: crate::i18n::text(catalog_lang, "default.rule.documents"),
                     condition: Condition {
                         extensions: vec!["pdf".into(), "docx".into(), "odt".into(), "txt".into()],
-                        pattern: String::new(),
-                        domain: String::new(),
+                        ..Condition::default()
                     },
                     category_id: "documents".into(),
                     action: "move".into(),
@@ -279,8 +294,7 @@ impl Config {
                     name: crate::i18n::text(catalog_lang, "default.rule.music"),
                     condition: Condition {
                         extensions: vec!["flac".into(), "mp3".into(), "ogg".into(), "opus".into()],
-                        pattern: String::new(),
-                        domain: String::new(),
+                        ..Condition::default()
                     },
                     category_id: "music".into(),
                     action: "move".into(),
@@ -290,9 +304,8 @@ impl Config {
                 },
             ],
             exclusions: vec![Condition {
-                extensions: Vec::new(),
                 pattern: ".*".into(),
-                domain: String::new(),
+                ..Condition::default()
             }],
         }
     }
@@ -398,22 +411,19 @@ impl Config {
         }
         Ok(())
     }
+    fn excluded(&self, path: &Path, origin_host: Option<&str>) -> bool {
+        self.exclusions
+            .iter()
+            .any(|condition| condition.matches_with_origin(path, origin_host))
+    }
     #[cfg(test)]
     fn decision(&self, path: &Path) -> Option<(&Rule, &Category)> {
-        self.decision_with_origin(path, None)
-    }
-    fn decision_with_origin(
-        &self,
-        path: &Path,
-        origin_host: Option<&str>,
-    ) -> Option<(&Rule, &Category)> {
-        if self
-            .exclusions
-            .iter()
-            .any(|c| c.matches_with_origin(path, origin_host))
-        {
+        if self.excluded(path, None) {
             return None;
         }
+        self.matching_rule(path, None)
+    }
+    fn matching_rule(&self, path: &Path, origin_host: Option<&str>) -> Option<(&Rule, &Category)> {
         let rule = self.rules.iter().find(|r| {
             r.active
                 && r.source
@@ -445,6 +455,9 @@ struct Stamp {
     ctime_ns: i64,
 }
 impl Stamp {
+    fn same_file(&self, other: &Self) -> bool {
+        self.dev == other.dev && self.ino == other.ino
+    }
     fn of(meta: &fs::Metadata) -> Self {
         Self {
             dev: meta.dev(),
@@ -502,6 +515,13 @@ impl Snapshot {
             hash: format!("{:x}", digest.finalize()),
             directory: false,
         })
+    }
+    fn verify_entry(&self, path: &Path) -> Result<()> {
+        if self.directory {
+            self.verify(path)
+        } else {
+            self.verify_stamp(path)
+        }
     }
     fn verify_stamp(&self, path: &Path) -> Result<()> {
         let metadata = fs::symlink_metadata(path)?;
@@ -561,13 +581,15 @@ struct MovePlan {
 pub struct Engine {
     pub config: Config,
     config_path: PathBuf,
+    config_directory: File,
     state_directory: PathBuf,
     db: Connection,
     _lock: File,
     _shared_lock: Option<File>,
     pending: HashMap<String, Pending>,
-    observed: HashMap<PathBuf, (Stamp, Instant)>,
+    observed: HashMap<PathBuf, (Stamp, Option<Instant>)>,
     snapshots: HashMap<PathBuf, Snapshot>,
+    directory_manifests: HashMap<PathBuf, payload::TreeManifest>,
     tokens: HashMap<PathBuf, (Stamp, String)>,
     pause_guard: Arc<AtomicBool>,
     queue: Vec<Value>,
@@ -744,6 +766,64 @@ pub(crate) fn gvariant_string(value: &str) -> String {
 fn file_identity(volume: &str, metadata: &fs::Metadata) -> String {
     format!("{volume}:{}", metadata.ino())
 }
+fn created_ns(metadata: &fs::Metadata) -> Option<i64> {
+    metadata
+        .created()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+fn mark_identity(volume: &str, metadata: &fs::Metadata) -> String {
+    // Birth time, when available, distinguishes a reused inode without losing a mark on edits.
+    let identity = file_identity(volume, metadata);
+    match created_ns(metadata) {
+        Some(created) => format!("{identity}:{created}"),
+        None => identity,
+    }
+}
+fn existing_file_matches(
+    saved: &str,
+    birth: Option<i64>,
+    volume: &str,
+    metadata: &fs::Metadata,
+) -> bool {
+    if birth
+        .zip(created_ns(metadata))
+        .is_some_and(|(past, current)| past != current)
+    {
+        return false;
+    }
+    saved == file_identity(volume, metadata)
+        || saved == format!("{}:{}", metadata.dev(), metadata.ino())
+}
+fn source_binding(db: &Connection, root: &Path) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT identity FROM source_folders WHERE root=?1",
+            [bytes(root)],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+fn source_matches(db: &Connection, root: &Path, volume: &str) -> Result<bool> {
+    let identity = mark_identity(volume, &fs::symlink_metadata(root)?);
+    Ok(source_binding(db, root)?.is_none_or(|saved| saved == identity))
+}
+fn remember_manual(db: &Connection, path: &Path) -> Result<()> {
+    // Recovery may run with a disconnected volume. Bind such a mark on the next scan.
+    let identity = path.parent().and_then(|root| {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        Some(mark_identity(&volume_id(root).ok()?, &metadata))
+    });
+    db.execute(
+        "INSERT OR REPLACE INTO manual_only(path,identity) VALUES(?1,?2)",
+        params![bytes(path), identity],
+    )?;
+    Ok(())
+}
 fn from_bytes(value: Vec<u8>) -> PathBuf {
     OsString::from_vec(value).into()
 }
@@ -753,6 +833,34 @@ pub(super) fn present(path: &Path) -> bool {
 fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
+}
+fn aria2_marker(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("aria2"))
+}
+fn downloading_paths(paths: &[PathBuf]) -> HashSet<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| aria2_marker(path))
+        .map(|path| path.with_extension(""))
+        .collect()
+}
+fn has_aria2_marker(path: &Path) -> bool {
+    // At action time check every spelling accepted by the scanner without
+    // listing an entire downloads folder again for each selected file.
+    let mut name = bytes(path).to_owned();
+    name.extend_from_slice(b".aria2");
+    let start = name.len() - 5;
+    (0..16).any(|mask| {
+        for (index, letter) in b"aria".iter().enumerate() {
+            name[start + index] = if mask & (1 << index) != 0 {
+                letter.to_ascii_uppercase()
+            } else {
+                *letter
+            };
+        }
+        present(Path::new(std::ffi::OsStr::from_bytes(&name)))
+    })
 }
 fn temporary(path: &Path) -> bool {
     let name = path
@@ -855,13 +963,12 @@ pub(super) fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> 
             error.raw_os_error(),
             Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
         ) {
-            if present(destination) {
-                return Err(std::io::Error::from_raw_os_error(libc::EEXIST).into());
-            }
-            fs::rename(source, destination)?;
-        } else {
-            return Err(error.into());
+            return Err(error).context(crate::i18n::text(
+                crate::i18n::configured_language(),
+                "err.rename_unsupported",
+            ));
         }
+        return Err(error.into());
     }
     destination_parent.sync_all()?;
     source_parent.sync_all()?;
@@ -944,6 +1051,7 @@ impl Engine {
         lock.try_lock_exclusive()
             .context(crate::i18n::text(startup_lang, "err.already_running"))?;
         let config_path = config_directory.join("settings.json");
+        let config_directory = File::open(config_directory)?;
         let first_run = !config_path.exists();
         let config: Config = if first_run {
             Config::initial()
@@ -959,9 +1067,10 @@ impl Engine {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, source BLOB NOT NULL, destination BLOB NOT NULL, snapshot TEXT NOT NULL, state TEXT NOT NULL, message TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS operations_state ON operations(state);
-            CREATE TABLE IF NOT EXISTS manual_only(path BLOB PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS deferred(path BLOB PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS existing_files(root BLOB NOT NULL, path BLOB NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(root,path));
+            CREATE TABLE IF NOT EXISTS manual_only(path BLOB PRIMARY KEY, identity TEXT);
+            CREATE TABLE IF NOT EXISTS deferred(path BLOB PRIMARY KEY, identity TEXT);
+            CREATE TABLE IF NOT EXISTS source_folders(root BLOB PRIMARY KEY, identity TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS existing_files(root BLOB NOT NULL, path BLOB NOT NULL, identity TEXT NOT NULL, created_ns INTEGER, PRIMARY KEY(root,path));
             CREATE TABLE IF NOT EXISTS origin_transfers(
                 id INTEGER PRIMARY KEY, source BLOB NOT NULL, destination BLOB NOT NULL,
                 hash TEXT NOT NULL, before TEXT NOT NULL, after TEXT NOT NULL);
@@ -971,9 +1080,24 @@ impl Engine {
             CREATE INDEX IF NOT EXISTS member_groups ON batch_members(group_head);
             CREATE INDEX IF NOT EXISTS member_batches ON batch_members(batch);
             CREATE TABLE IF NOT EXISTS copies(operation INTEGER PRIMARY KEY, direction TEXT NOT NULL, temporary BLOB NOT NULL, holding BLOB NOT NULL, fingerprint TEXT);")?;
+        // Keep the original identity column readable by earlier builds.
+        for (table, column, ty) in [
+            ("deferred", "identity", "TEXT"),
+            ("manual_only", "identity", "TEXT"),
+            ("existing_files", "created_ns", "INTEGER"),
+        ] {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, column],
+                |row| row.get::<_, bool>(0),
+            )? {
+                db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+            }
+        }
         let mut engine = Self {
             config,
             config_path,
+            config_directory,
             state_directory: state.canonicalize()?,
             db,
             _lock: lock,
@@ -981,6 +1105,7 @@ impl Engine {
             pending: HashMap::new(),
             observed: HashMap::new(),
             snapshots: HashMap::new(),
+            directory_manifests: HashMap::new(),
             tokens: HashMap::new(),
             pause_guard: Arc::new(AtomicBool::new(false)),
             queue: Vec::new(),
@@ -997,11 +1122,29 @@ impl Engine {
         engine.recover()?;
         Ok(engine)
     }
-    fn validate_watch_root(&self, root: &Path) -> Result<()> {
-        let config_directory = self.config_path.parent().unwrap().canonicalize()?;
+    fn validate_location(&self, path: &Path, moving: bool) -> Result<()> {
+        let config = self.config_location()?;
+        let overlaps =
+            |internal: &Path| path.starts_with(internal) || moving && internal.starts_with(path);
+        // Flatpak also keeps its shared instance lock and browser bridge outside the sandbox.
+        let host_data = self._shared_lock.is_some()
+            && [
+                crate::browser_bridge::host_data_local_dir(),
+                crate::browser_bridge::host_config_dir(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|base| {
+                let folder = base.join("downloads-triage");
+                overlaps(&folder) || overlaps(&crate::ipc::canonicalize_existing_prefix(&folder))
+            });
         ensure!(
-            !root.starts_with(config_directory) && !root.starts_with(&self.state_directory),
-            "Нельзя сортировать папки настроек и журнала приложения"
+            !overlaps(&config) && !overlaps(&self.state_directory) && !host_data,
+            "{}",
+            crate::i18n::text(
+                crate::i18n::resolve_language(&self.config.language),
+                "err.application_data"
+            )
         );
         Ok(())
     }
@@ -1041,6 +1184,22 @@ impl Engine {
                 && !folder.starts_with(&self.config.root)
                 && !folder.starts_with(&config.root)
             {
+                // Saving another setting must never rebind an existing category through a new symlink.
+                if category.volume.is_some() || category.device.is_some() {
+                    if let Some(old) = self.config.categories.iter().find(|old| {
+                        old.id == category.id
+                            && old.folder == category.folder
+                            && (old.volume.is_some() || old.device.is_some())
+                    }) {
+                        category.device = old.device;
+                        category.volume = old.volume.clone().or_else(|| {
+                            self.external_volume(folder, None, old.device)
+                                .ok()
+                                .map(|(_, volume)| volume)
+                        });
+                        continue;
+                    }
+                }
                 let canonical_folder = folder
                     .canonicalize()
                     .unwrap_or_else(|_| folder.to_path_buf());
@@ -1060,25 +1219,6 @@ impl Engine {
                         )?;
                     }
                     continue;
-                }
-                let previous = self.config.categories.iter().find(|old| {
-                    old.id == category.id
-                        && (old.folder == category.folder
-                            || Path::new(&old.folder) == canonical_folder)
-                });
-                let keep_existing = category.volume.is_some() || category.device.is_some();
-                if let Some(old) = previous.filter(|_| keep_existing) {
-                    category.folder = canonical_folder.to_string_lossy().into_owned();
-                    if old.volume.is_some() {
-                        category.volume = old.volume.clone();
-                        category.device = old.device;
-                        continue;
-                    }
-                    if old.device.is_some() {
-                        category.device = old.device;
-                        category.volume = volume_id(&canonical_folder).ok();
-                        continue;
-                    }
                 }
                 let (device, volume) = self.external_volume(&canonical_folder, None, None)?;
                 category.folder = canonical_folder.to_string_lossy().into_owned();
@@ -1138,6 +1278,7 @@ impl Engine {
         if self.config.root != config.root {
             self.observed.clear();
             self.snapshots.clear();
+            self.directory_manifests.clear();
             self.tokens.clear();
         }
         self.config = config;
@@ -1176,20 +1317,22 @@ impl Engine {
                 }
             }
         }
-        let stale_roots = self
-            .db
-            .prepare("SELECT DISTINCT root FROM existing_files")?
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|raw| !watched.contains(&from_bytes(raw.clone())))
-            .collect::<Vec<_>>();
-        if !stale_roots.is_empty() {
-            let mut delete = self
+        for table in ["existing_files", "source_folders"] {
+            let stale_roots = self
                 .db
-                .prepare("DELETE FROM existing_files WHERE root=?1")?;
-            for raw in stale_roots {
-                delete.execute([raw])?;
+                .prepare(&format!("SELECT DISTINCT root FROM {table}"))?
+                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|raw| !watched.contains(&from_bytes(raw.clone())))
+                .collect::<Vec<_>>();
+            if !stale_roots.is_empty() {
+                let mut delete = self
+                    .db
+                    .prepare(&format!("DELETE FROM {table} WHERE root=?1"))?;
+                for raw in stale_roots {
+                    delete.execute([raw])?;
+                }
             }
         }
         Ok(())
@@ -1210,7 +1353,7 @@ impl Engine {
                 == path,
             "Путь назначения содержит ссылку или изменился"
         );
-        self.validate_watch_root(path)?;
+        self.validate_location(path, false)?;
         let metadata = fs::metadata(path)?;
         ensure!(metadata.is_dir(), "Назначение не является папкой");
         let current_volume = volume_id(path)?;
@@ -1233,30 +1376,16 @@ impl Engine {
         input: &Path,
         create: bool,
     ) -> Result<(PathBuf, u64)> {
+        let target = root.join(input);
         ensure!(
             self.config
                 .watched_folders()
-                .all(|source| if input.is_absolute() {
-                    input != source.path
-                } else {
-                    root.join(input) != source.path
-                }),
+                .all(|source| target != source.path),
             "Нельзя перемещать файлы прямо во входящую папку"
         );
+        self.validate_location(&target, false)?;
         let lang = crate::i18n::resolve_language(&self.config.language);
-        if !input.is_absolute() || input.starts_with(root) {
-            return Ok((
-                safe_destination_for(root, input, create, lang)?,
-                fs::metadata(root)?.dev(),
-            ));
-        }
-        let canonical_input = input.canonicalize().unwrap_or_else(|_| input.to_path_buf());
-        if canonical_input.starts_with(root) {
-            return Ok((
-                safe_destination_for(root, &canonical_input, create, lang)?,
-                fs::metadata(root)?.dev(),
-            ));
-        }
+        // Match the saved path before resolving links, including a season subfolder.
         let anchor = self
             .config
             .categories
@@ -1264,51 +1393,83 @@ impl Engine {
             .filter_map(|category| {
                 let base = Path::new(&category.folder);
                 ((category.volume.is_some() || category.device.is_some())
-                    && canonical_input.starts_with(base))
+                    && input.starts_with(base))
                 .then_some((base, category.volume.as_deref(), category.device))
             })
             .max_by_key(|(path, _, _)| path.components().count());
         if let Some((base, expected_volume, expected_device)) = anchor {
             let (device, _) = self.external_volume(base, expected_volume, expected_device)?;
-            let output = if base == canonical_input {
+            let output = if base == input {
                 base.to_path_buf()
             } else {
-                safe_destination_for(base, &canonical_input, create, lang)?
+                safe_destination_for(base, input, create, lang)?
             };
             Ok((output, device))
+        } else if !input.is_absolute() || input.starts_with(root) {
+            Ok((
+                safe_destination_for(root, input, create, lang)?,
+                fs::metadata(root)?.dev(),
+            ))
         } else {
-            let (device, _) = self.external_volume(&canonical_input, None, None)?;
-            Ok((canonical_input, device))
+            let (device, _) = self.external_volume(input, None, None)?;
+            Ok((input.to_path_buf(), device))
         }
     }
     fn normalize_source(&self, path: &Path, previous: &[Source]) -> Result<PathBuf> {
         ensure!(path.is_absolute(), "Выберите существующую папку загрузок");
         if !self.first_run && previous.iter().any(|source| source.path == path) {
-            self.validate_watch_root(path)?;
+            self.validate_location(path, false)?;
             return Ok(path.to_path_buf());
         }
         let root = path.canonicalize().context("Папка наблюдения недоступна")?;
         ensure!(root.is_dir(), "Выберите существующую папку загрузок");
-        self.validate_watch_root(&root)?;
+        self.validate_location(&root, false)?;
         Ok(root)
     }
-    fn source_entries(&self, root: &Path) -> Result<Vec<PathBuf>> {
-        ensure!(root.canonicalize()? == root, "Путь к папке изменился");
-        self.validate_watch_root(root)?;
+    fn source_entries(&self, root: &Path) -> Result<(Vec<PathBuf>, String)> {
+        let changed = || {
+            crate::i18n::text(
+                crate::i18n::resolve_language(&self.config.language),
+                "err.source_changed",
+            )
+        };
+        ensure!(root.canonicalize()? == root, "{}", changed());
+        self.validate_location(root, false)?;
+        let volume = volume_id(root)?;
+        let original = fs::symlink_metadata(root)?;
+        let identity = mark_identity(&volume, &original);
+        // An empty mount point must not clear the original folder's queue marks.
+        let saved = source_binding(&self.db, root)?;
+        ensure!(
+            original.is_dir() && saved.as_ref().is_none_or(|value| *value == identity),
+            "{}",
+            changed()
+        );
         let mut paths = fs::read_dir(root)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(
+            Stamp::of(&original).same_file(&Stamp::of(&fs::symlink_metadata(root)?)),
+            "{}",
+            changed()
+        );
+        if saved.is_none() {
+            self.db.execute(
+                "INSERT INTO source_folders(root,identity) VALUES(?1,?2)",
+                params![bytes(root), identity],
+            )?;
+        }
         paths.sort();
-        Ok(paths)
+        Ok((paths, volume))
     }
     fn record_existing_files(&mut self, root: &Path) -> Result<()> {
-        let paths = self.source_entries(root)?;
-        let volume = volume_id(root)?;
+        let (paths, volume) = self.source_entries(root)?;
         let transaction = self.db.transaction()?;
         transaction.execute("DELETE FROM existing_files WHERE root=?1", [bytes(root)])?;
         {
-            let mut insert = transaction
-                .prepare("INSERT INTO existing_files(root,path,identity) VALUES(?1,?2,?3)")?;
+            let mut insert = transaction.prepare(
+                "INSERT INTO existing_files(root,path,identity,created_ns) VALUES(?1,?2,?3,?4)",
+            )?;
             for path in paths {
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
@@ -1319,7 +1480,8 @@ impl Engine {
                     insert.execute(params![
                         bytes(root),
                         bytes(&path),
-                        file_identity(&volume, &metadata)
+                        file_identity(&volume, &metadata),
+                        created_ns(&metadata)
                     ])?;
                 }
             }
@@ -1327,53 +1489,106 @@ impl Engine {
         transaction.commit()?;
         Ok(())
     }
-    fn prune_missing_entries(&mut self, root: &Path, entries: &[PathBuf]) -> Result<()> {
-        let present_paths: HashSet<&Path> = entries.iter().map(PathBuf::as_path).collect();
-        self.directories
-            .retain(|path| path.parent() != Some(root) || present_paths.contains(path.as_path()));
-        for table in ["deferred", "manual_only"] {
-            let stale = self
-                .db
-                .prepare(&format!("SELECT path FROM {table}"))?
-                .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|raw| {
-                    let path = from_bytes(raw.clone());
-                    path.parent() == Some(root) && !present_paths.contains(path.as_path())
-                })
-                .collect::<Vec<_>>();
-            if !stale.is_empty() {
-                let mut delete = self
-                    .db
-                    .prepare(&format!("DELETE FROM {table} WHERE path=?1"))?;
-                for raw in stale {
-                    delete.execute([raw])?;
-                }
+    fn read_marks(
+        &self,
+        table: &str,
+        root: &Path,
+        entries: &HashSet<&Path>,
+    ) -> Result<HashMap<PathBuf, Option<String>>> {
+        let rows = self
+            .db
+            .prepare(&format!("SELECT path,identity FROM {table}"))?
+            .query_map([], |row| Ok((from_bytes(row.get(0)?), row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut marks = HashMap::new();
+        for (path, identity) in rows {
+            if path.parent() != Some(root) {
+                continue;
+            }
+            if entries.contains(path.as_path()) {
+                marks.insert(path, identity);
+            } else {
+                self.db.execute(
+                    &format!("DELETE FROM {table} WHERE path=?1"),
+                    [bytes(&path)],
+                )?;
             }
         }
-        Ok(())
+        Ok(marks)
+    }
+
+    fn mark_applies(
+        &self,
+        table: &str,
+        path: &Path,
+        volume: &str,
+        metadata: &fs::Metadata,
+        saved: Option<&Option<String>>,
+    ) -> Result<bool> {
+        let Some(saved) = saved else {
+            return Ok(false);
+        };
+        let current = mark_identity(volume, metadata);
+        if let Some(identity) = saved {
+            if identity != &current {
+                self.db
+                    .execute(&format!("DELETE FROM {table} WHERE path=?1"), [bytes(path)])?;
+                return Ok(false);
+            }
+        } else {
+            // Path-only rows from older versions stay protected when first encountered.
+            self.db.execute(
+                &format!("UPDATE {table} SET identity=?2 WHERE path=?1"),
+                params![bytes(path), current],
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn is_deferred(&self, path: &Path) -> Result<bool> {
+        let mark = self
+            .db
+            .query_row(
+                "SELECT identity FROM deferred WHERE path=?1",
+                [bytes(path)],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        if mark.is_none() {
+            return Ok(false);
+        }
+        let volume = volume_id(path.parent().context("Нет исходной папки")?)?;
+        self.mark_applies(
+            "deferred",
+            path,
+            &volume,
+            &fs::symlink_metadata(path)?,
+            mark.as_ref(),
+        )
+    }
+
+    fn config_location(&self) -> Result<PathBuf> {
+        let path = self.config_path.parent().unwrap().canonicalize()?;
+        ensure!(
+            Stamp::of(&self.config_directory.metadata()?)
+                .same_file(&Stamp::of(&fs::metadata(&path)?)),
+            "{}",
+            crate::i18n::text(
+                crate::i18n::resolve_language(&self.config.language),
+                "err.settings_changed"
+            )
+        );
+        Ok(path)
     }
     fn write_settings(&self, config: &Config) -> Result<()> {
-        let temporary = self.config_path.with_extension("json.new");
-        let result = (|| -> Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&serde_json::to_vec_pretty(config)?)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &self.config_path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-            return result;
-        }
-        sync_dir(self.config_path.parent().unwrap())?;
+        self.config_location()?;
+        // Keep writes anchored to the directory opened at startup, even if its path changes.
+        let path = PathBuf::from(format!(
+            "/proc/self/fd/{}/settings.json",
+            self.config_directory.as_raw_fd()
+        ));
+        crate::browser_bridge::write_atomic(&path, &serde_json::to_vec_pretty(config)?, 0o600)?;
+        self.config_directory.sync_all()?;
         Ok(())
     }
     fn snapshot(&mut self, path: &Path, stamp: &Stamp) -> Result<Snapshot> {
@@ -1409,6 +1624,8 @@ impl Engine {
         }
         self.observed.retain(|path, _| seen.contains(path));
         self.snapshots.retain(|path, _| seen.contains(path));
+        self.directory_manifests
+            .retain(|path, _| seen.contains(path));
         self.tokens.retain(|path, _| seen.contains(path));
         Ok(())
     }
@@ -1419,26 +1636,25 @@ impl Engine {
         seen: &mut HashSet<PathBuf>,
     ) -> Result<()> {
         let lang = crate::i18n::resolve_language(&self.config.language);
-        let paths = self.source_entries(&source.path)?;
-        self.prune_missing_entries(&source.path, &paths)?;
-        let source_volume = volume_id(&source.path)?;
+        let (paths, source_volume) = self.source_entries(&source.path)?;
         let origins_db = download_origin::open_readonly(&self.state_directory);
-        let subtitle_groups = self.subtitle_catalog(&paths, origins_db.as_ref());
-        let deferred_set: HashSet<Vec<u8>> = self
-            .db
-            .prepare("SELECT path FROM deferred")?
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let manual_set: HashSet<Vec<u8>> = self
-            .db
-            .prepare("SELECT path FROM manual_only")?
-            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let existing_set: HashMap<Vec<u8>, String> = if source.only_new {
+        let present_paths: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+        self.directories.retain(|path| {
+            path.parent() != Some(&source.path) || present_paths.contains(path.as_path())
+        });
+        let deferred_set = self.read_marks("deferred", &source.path, &present_paths)?;
+        let manual_set = self.read_marks("manual_only", &source.path, &present_paths)?;
+        let downloading_paths = downloading_paths(&paths);
+        let mut media_files = Vec::new();
+        let mut legacy_births = Vec::new();
+        let existing_set = if source.only_new {
             self.db
-                .prepare("SELECT path,identity FROM existing_files WHERE root=?1")?
+                .prepare("SELECT path,identity,created_ns FROM existing_files WHERE root=?1")?
                 .query_map([bytes(&source.path)], |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        (row.get::<_, String>(1)?, row.get::<_, Option<i64>>(2)?),
+                    ))
                 })?
                 .collect::<rusqlite::Result<_>>()?
         } else {
@@ -1461,32 +1677,76 @@ impl Engine {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
+            if !meta.is_dir() {
+                self.directories.remove(&path);
+                self.directory_manifests.remove(&path);
+            }
             let directory = meta.is_dir() && self.directories.contains(&path);
-            if (!meta.is_file() && !directory) || temporary(&path) {
+            let media_file = meta.is_file() && media::is_media_or_subtitle(&path);
+            let temporary = temporary(&path);
+            if (!meta.is_file() && !directory) || (temporary && !media_file) {
+                continue;
+            }
+            let stamp = Stamp::of(&meta);
+            let (origin_page, origin_file, title) = origins_db
+                .as_ref()
+                .filter(|_| !directory)
+                .and_then(|db| {
+                    download_origin::details_for_file(db, &path, &stamp, || {
+                        self.snapshot(&path, &stamp)
+                            .ok()
+                            .map(|snapshot| snapshot.hash)
+                    })
+                })
+                .unwrap_or_default();
+            let origin_host = download_origin::url_host(&origin_page)
+                .or_else(|| download_origin::url_host(&origin_file));
+            if self.config.excluded(&path, origin_host.as_deref()) {
+                continue;
+            }
+            if media_file {
+                media_files.push(path.clone());
+            }
+            if temporary {
                 continue;
             }
             seen.insert(path.clone());
-            let stamp = Stamp::of(&meta);
-            let (origin_page, origin_file) = if directory {
-                (String::new(), String::new())
-            } else {
-                origins_db
-                    .as_ref()
-                    .and_then(|db| download_origin::origin_for_file(db, &path, &stamp))
-                    .unwrap_or_default()
-            };
-            let origin_host = download_origin::url_host(&origin_page)
-                .or_else(|| download_origin::url_host(&origin_file));
-            if self
-                .config
-                .exclusions
-                .iter()
-                .any(|c| c.matches_with_origin(&path, origin_host.as_deref()))
-            {
+            if self.mark_applies(
+                "deferred",
+                &path,
+                &source_volume,
+                &meta,
+                deferred_set.get(&path),
+            )? {
                 continue;
             }
-            if deferred_set.contains(bytes(&path)) {
-                continue;
+            let restored = self.mark_applies(
+                "manual_only",
+                &path,
+                &source_volume,
+                &meta,
+                manual_set.get(&path),
+            )?;
+            let mut downloading = downloading_paths.contains(&path);
+            let mut bundle_error = None;
+            if directory {
+                // A directory's own timestamp does not track nested edits or downloads.
+                let current = payload::tree_manifest(&path);
+                if self.directory_manifests.get(&path) != current.as_ref().ok() {
+                    self.snapshots.remove(&path);
+                    self.tokens.remove(&path);
+                    self.directory_manifests.remove(&path);
+                    if let Some(observation) = self.observed.get_mut(&path) {
+                        observation.1 = None;
+                    }
+                }
+                match current {
+                    Ok(tree) => {
+                        downloading |= tree.has_active_download();
+                        self.directory_manifests.insert(path.clone(), tree);
+                    }
+                    Err(error) => bundle_error = Some(error),
+                }
             }
             let observation = self.observed.entry(path.clone()).or_insert_with(|| {
                 let old_enough = now_unix.saturating_sub(stamp.mtime) >= 65
@@ -1496,32 +1756,36 @@ impl Engine {
                 } else {
                     now
                 };
-                (stamp.clone(), observed_at)
+                (stamp.clone(), Some(observed_at))
             });
-            if observation.0 != stamp {
-                *observation = (stamp.clone(), now);
+            if downloading {
+                // A paused download can keep an unchanged size and mtime for hours.
+                if observation.1.is_some() {
+                    self.tokens.remove(&path);
+                    self.snapshots.remove(&path);
+                }
+                *observation = (stamp.clone(), None);
+            } else if observation.0 != stamp || observation.1.is_none() {
+                *observation = (stamp.clone(), Some(now));
             }
-            let elapsed = now.saturating_duration_since(observation.1);
+            let elapsed = now.saturating_duration_since(observation.1.unwrap_or(now));
             let stable = elapsed >= Duration::from_secs(60);
             let wait_seconds = if stable {
                 0
             } else {
                 60u64.saturating_sub(elapsed.as_secs()).max(1)
             };
-            let restored = manual_set.contains(bytes(&path));
-            let legacy_identity = format!("{}:{}", meta.dev(), meta.ino());
-            let current_identity = file_identity(&source_volume, &meta);
-            let existing = source.only_new
-                && existing_set
-                    .get(bytes(&path))
-                    .is_some_and(|id| *id == current_identity || *id == legacy_identity);
-            let planned_name = if self.config.rename_numeric_from_page && !directory {
-                origins_db
-                    .as_ref()
-                    .and_then(|db| download_origin::title_for_file(db, &path, &stamp))
-                    .and_then(|title| {
-                        download_origin::numeric_renamed_filename(&path, &title, &rule_ext_refs)
-                    })
+            let existing = existing_set.get(bytes(&path)).is_some_and(|(id, birth)| {
+                let matches = existing_file_matches(id, *birth, &source_volume, &meta);
+                if matches && birth.is_none() {
+                    if let Some(time) = created_ns(&meta) {
+                        legacy_births.push((path.clone(), time));
+                    }
+                }
+                matches
+            });
+            let planned_name = if self.config.rename_numeric_from_page && !title.is_empty() {
+                download_origin::numeric_renamed_filename(&path, &title, &rule_ext_refs)
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             } else {
@@ -1530,8 +1794,7 @@ impl Engine {
             let decision = if restored {
                 None
             } else {
-                self.config
-                    .decision_with_origin(&path, origin_host.as_deref())
+                self.config.matching_rule(&path, origin_host.as_deref())
             };
             let category_id = decision.map(|(_, c)| c.id.clone()).unwrap_or_default();
             let mut destination = decision
@@ -1586,7 +1849,13 @@ impl Engine {
             if season_missing && !directory && !existing {
                 reason = crate::i18n::text(lang, "reason.season_missing");
             }
-            let snapshot = if stable {
+            let snapshot = if let Some(error) = bundle_error {
+                reason = format!("{error:#}");
+                None
+            } else if downloading {
+                reason = crate::i18n::text(lang, "reason.downloading");
+                None
+            } else if stable {
                 match self.snapshot(&path, &stamp) {
                     Ok(value) => Some(value),
                     Err(error) => {
@@ -1623,7 +1892,15 @@ impl Engine {
                 },
             );
         }
-        self.attach_subtitles(start, subtitle_groups);
+        if !legacy_births.is_empty() {
+            let tx = self.db.transaction()?;
+            for (file, time) in legacy_births {
+                tx.execute("UPDATE existing_files SET created_ns=?3 WHERE root=?1 AND path=?2 AND created_ns IS NULL",
+                    params![bytes(&source.path), bytes(&file), time])?;
+            }
+            tx.commit()?;
+        }
+        self.attach_subtitles(start, media::subtitles(&media_files));
         Ok(())
     }
     fn subtitle_catalog(
@@ -1648,11 +1925,7 @@ impl Engine {
                         download_origin::origin_for_file(db, path, &Stamp::of(&metadata))?;
                     download_origin::url_host(&page).or_else(|| download_origin::url_host(&file))
                 });
-                !self
-                    .config
-                    .exclusions
-                    .iter()
-                    .any(|condition| condition.matches_with_origin(path, origin_host.as_deref()))
+                !self.config.excluded(path, origin_host.as_deref())
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1728,11 +2001,19 @@ impl Engine {
                     .collect::<Vec<_>>());
             }
             row["manual_only"] = json!(manual);
-            let pending = self.pending.get_mut(row["id"].as_str().unwrap()).unwrap();
+            // Confirmations must refer to the exact set of companion versions shown.
+            let mut token = row["id"].as_str().unwrap().to_owned();
+            let mut pending = self.pending.remove(&token).unwrap();
+            for path in &companions {
+                token.push('.');
+                token.push_str(&self.tokens[path].1);
+            }
+            row["id"] = json!(token);
             pending.companions = companions;
             if !ready {
                 pending.snapshot = None;
             }
+            self.pending.insert(token, pending);
         }
         self.queue
             .retain(|row| !row["id"].as_str().is_some_and(|id| combined.contains(id)));
@@ -1809,10 +2090,7 @@ impl Engine {
                             params![bytes(&source), bytes(&target), serde_json::to_string(&snapshot)?, format!("{error:#}")])?;
                     }
                     for path in std::iter::once(&source).chain(held.iter()) {
-                        self.db.execute(
-                            "INSERT OR IGNORE INTO manual_only(path) VALUES(?1)",
-                            [bytes(path)],
-                        )?;
+                        remember_manual(&self.db, path)?;
                     }
                 }
             }
@@ -1902,6 +2180,8 @@ impl Engine {
         ensure!(state == "moved", "Эта операция недоступна для отмены");
         let source = from_bytes(source);
         let destination = from_bytes(destination);
+        self.validate_location(&source, true)?;
+        self.validate_location(&destination, true)?;
         ensure!(
             !present(&source),
             "Исходный путь уже занят; отмена ничего не перезаписала"
@@ -1987,6 +2267,8 @@ impl Engine {
                 params![id, next_state, next_message],
             )?;
             if untouched {
+                self.db
+                    .execute("DELETE FROM manual_only WHERE path=?1", [bytes(&source)])?;
                 let _ = self
                     .db
                     .execute("DELETE FROM copies WHERE operation=?1", [id]);
@@ -2013,6 +2295,9 @@ impl Engine {
             params![id, state, message, after_json],
         )?;
         transaction.execute("DELETE FROM copies WHERE operation=?1", [id])?;
+        if state == "undone" {
+            remember_manual(&transaction, destination)?;
+        }
         if !before.directory {
             transaction.execute(
                 "INSERT INTO origin_transfers(source,destination,hash,before,after) VALUES(?1,?2,?3,?4,?5)",
@@ -2020,6 +2305,10 @@ impl Engine {
             )?;
         }
         transaction.commit()?;
+        // File moves are already durable. History can resolve the destination
+        // if the optional browser database is unavailable during the move.
+        let _ =
+            download_origin::carry_in(&self.state_directory, source, before, destination, after);
         Ok(())
     }
     fn recover(&mut self) -> Result<()> {
@@ -2040,12 +2329,6 @@ impl Engine {
                 self.recover_copy(id, direction, old, new, &snapshot)?
             {
                 if let (true, Some(current)) = (done, current.as_ref()) {
-                    let _ = download_origin::carry_in(
-                        &self.state_directory,
-                        &snapshot,
-                        current,
-                        Some(new),
-                    );
                     self.finish_transfer(id, old, new, &snapshot, current, completed, &message)?;
                     continue;
                 }
@@ -2060,10 +2343,7 @@ impl Engine {
                     ],
                 )?;
                 if !done && direction == "move" {
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO manual_only(path) VALUES(?1)",
-                        [bytes(old)],
-                    )?;
+                    remember_manual(&self.db, old)?;
                 }
                 continue;
             }
@@ -2083,19 +2363,10 @@ impl Engine {
                     )
                 };
             if state == "planned" && new_state != "moved" {
-                self.db.execute(
-                    "INSERT OR IGNORE INTO manual_only(path) VALUES(?1)",
-                    [bytes(old)],
-                )?;
+                remember_manual(&self.db, old)?;
             }
             if new_state == completed {
                 let current = current.context("Не найден результат восстановленного переноса")?;
-                let _ = download_origin::carry_in(
-                    &self.state_directory,
-                    &snapshot,
-                    &current,
-                    Some(new),
-                );
                 self.finish_transfer(id, old, new, &snapshot, &current, completed, message)?;
                 continue;
             }
@@ -2107,10 +2378,25 @@ impl Engine {
         Ok(())
     }
     fn history(&self) -> Result<Vec<Value>> {
-        Ok(self.db.prepare("SELECT o.id,o.created,o.source,o.destination,o.state,o.message,b.batch,b.group_head,(SELECT count(*) FROM batch_members WHERE group_head=b.group_head) FROM operations o LEFT JOIN batch_members b ON o.id=b.operation ORDER BY o.id DESC LIMIT 500")?.query_map([], |r| {
+        Ok(self.db.prepare(
+            "WITH recent AS (
+                SELECT o.id,o.created,o.source,o.destination,o.state,o.message,b.batch,b.group_head
+                FROM operations o LEFT JOIN batch_members b ON o.id=b.operation
+                ORDER BY o.id DESC LIMIT 500
+            ), remaining AS (
+                SELECT m.batch, m.group_head, count(*) AS group_size,
+                       sum(count(*)) OVER (PARTITION BY m.batch) AS batch_count
+                FROM batch_members m JOIN operations o ON m.operation=o.id
+                WHERE o.state='moved' AND m.batch IN (SELECT batch FROM recent)
+                GROUP BY m.batch,m.group_head
+            )
+            SELECT r.*,coalesce(m.group_size,0),coalesce(m.batch_count,0)
+            FROM recent r LEFT JOIN remaining m ON m.batch=r.batch AND m.group_head=r.group_head
+            ORDER BY r.id DESC"
+        )?.query_map([], |r| {
             let source = from_bytes(r.get(2)?);
             let destination = from_bytes(r.get(3)?);
-            Ok(json!({"id":r.get::<_,i64>(0)?, "created":r.get::<_,String>(1)?, "source":source.to_string_lossy(), "destination":destination.to_string_lossy(), "state":r.get::<_,String>(4)?, "message":r.get::<_,String>(5)?,"batch":r.get::<_,Option<i64>>(6)?,"group":r.get::<_,Option<i64>>(7)?,"group_size":r.get::<_,i64>(8)?}))
+            Ok(json!({"id":r.get::<_,i64>(0)?, "created":r.get::<_,String>(1)?, "source":source.to_string_lossy(), "destination":destination.to_string_lossy(), "state":r.get::<_,String>(4)?, "message":r.get::<_,String>(5)?,"batch":r.get::<_,Option<i64>>(6)?,"group":r.get::<_,Option<i64>>(7)?,"group_size":r.get::<_,i64>(8)?, "batch_count":r.get::<_,i64>(9)?}))
         })?.collect::<rusqlite::Result<Vec<_>>>()?)
     }
     fn execute(&mut self, request: Value) -> Result<()> {
@@ -2282,17 +2568,18 @@ impl Engine {
                     .filter(|source| scope.as_ref().is_none_or(|path| path == &source.path))
                 {
                     let paths = match self.source_entries(&source.path) {
-                        Ok(paths) => paths,
+                        Ok((paths, _)) => paths,
                         Err(_) => {
                             unavailable.push(source.path.display().to_string());
                             continue;
                         }
                     };
+                    let downloads = downloading_paths(&paths);
                     for path in paths {
                         let Ok(metadata) = fs::symlink_metadata(&path) else {
                             continue;
                         };
-                        if !metadata.is_file() || temporary(&path) {
+                        if !metadata.is_file() || temporary(&path) || downloads.contains(&path) {
                             continue;
                         }
                         let origin_host = origins_db.as_ref().and_then(|db| {
@@ -2463,6 +2750,7 @@ impl Engine {
                     crate::i18n::text(lang, "err.bundle_dir_invalid")
                 );
                 let path = raw.canonicalize()?;
+                self.validate_location(&path, true)?;
                 let root = path
                     .parent()
                     .context(crate::i18n::text(lang, "err.bundle_dir_outside"))?;
@@ -2503,12 +2791,24 @@ impl Engine {
             "defer" => {
                 let token = request["id"].as_str().context("Нет ID")?;
                 let item = self.pending.get(token).context("Предпросмотр устарел")?;
+                let root = item.path.parent().context("Нет исходной папки")?;
+                let volume = volume_id(root)?;
+                let transaction = self.db.transaction()?;
                 for path in std::iter::once(&item.path).chain(item.companions.iter()) {
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO deferred(path) VALUES(?1)",
-                        [bytes(path)],
+                    let metadata = fs::symlink_metadata(path)?;
+                    ensure!(
+                        self.tokens
+                            .get(path)
+                            .is_some_and(|(stamp, _)| *stamp == Stamp::of(&metadata)),
+                        "{}",
+                        crate::i18n::text(lang, "err.preview_stale")
+                    );
+                    transaction.execute(
+                        "INSERT OR REPLACE INTO deferred(path,identity) VALUES(?1,?2)",
+                        params![bytes(path), mark_identity(&volume, &metadata)],
                     )?;
                 }
+                transaction.commit()?;
                 self.scan_at(Instant::now())?;
             }
             "trash" => {
@@ -2528,6 +2828,8 @@ impl Engine {
                     "{}",
                     crate::i18n::text(lang, "err.no_files_selected")
                 );
+                // Catch newly arrived subtitles even before the next background scan.
+                self.scan_at(Instant::now())?;
                 let (trashed, error) = self.trash_items(&ids);
                 self.scan_at(Instant::now())?;
                 if let Some(error) = error {
@@ -2652,6 +2954,17 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    pub(super) fn other_device() -> TempDir {
+        let parent =
+            std::env::var_os("TRIAGE_TEST_OTHER_DEVICE").unwrap_or_else(|| "/dev/shm".into());
+        let directory = TempDir::new_in(parent).unwrap();
+        assert_ne!(
+            fs::metadata(std::env::temp_dir()).unwrap().dev(),
+            fs::metadata(directory.path()).unwrap().dev()
+        );
+        directory
+    }
+
     fn command(engine: &mut Engine, request: Value) -> Value {
         serde_json::from_str(&engine.command(&request.to_string())).unwrap()
     }
@@ -2704,8 +3017,7 @@ mod tests {
         ] {
             let condition = Condition {
                 extensions: vec![extension.into()],
-                pattern: String::new(),
-                domain: String::new(),
+                ..Condition::default()
             };
             assert!(condition.validate().is_err(), "{extension:?}");
         }
@@ -2797,7 +3109,7 @@ mod tests {
     #[test]
     fn external_destination_preserves_source_when_missing_and_moves_between_devices() {
         let (_temp, mut engine) = fixture();
-        let other = TempDir::new_in("/dev/shm").unwrap();
+        let other = other_device();
         let folder = other.path().join("archive");
         fs::create_dir(&folder).unwrap();
         let root = engine.config.root.clone();
@@ -2885,6 +3197,7 @@ mod tests {
                 params![bytes(&temporary), bytes(&root.join(".source.part"))],
             )
             .unwrap();
+        assert!(engine.copy_has_progress(1).unwrap());
         engine.recover().unwrap();
         let history = engine.history().unwrap();
         assert_eq!(history[0]["state"], "needs_review");
@@ -2911,11 +3224,13 @@ mod tests {
                 Some(libc::EFBIG)
             );
             expected.verify(&source).unwrap();
-            assert!(!temporary.exists());
+            // The partial copy is retained at the journaled path. A separate
+            // writer may have touched it while the write failed.
+            assert_eq!(fs::read(&temporary).unwrap(), vec![7u8; 64 * 1024]);
             return;
         }
         let source_dir = TempDir::new().unwrap();
-        let target_dir = TempDir::new_in("/dev/shm").unwrap();
+        let target_dir = other_device();
         let source = source_dir.path().join("installer.bin");
         fs::write(&source, vec![7u8; 256 * 1024]).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -3044,6 +3359,24 @@ mod tests {
             .into()
     }
     #[test]
+    fn compiled_patterns_remain_private_and_follow_rule_edits() {
+        let json = json!({"extensions":["tar.gz"], "pattern":"Backup*", "domain":"example.test"});
+        let mut condition: Condition = serde_json::from_value(json.clone()).unwrap();
+        assert!(!condition.matches(Path::new("Backup.png")));
+        assert!(condition.compiled.borrow().is_none());
+        condition.validate().unwrap();
+        let file = Path::new("backup01.TAR.GZ");
+        assert!(condition.matches_with_origin(file, Some("cdn.example.test")));
+        assert!(!condition.matches_with_origin(file, Some("another.test")));
+        assert_eq!(serde_json::to_value(&condition).unwrap(), json);
+        condition.pattern = "New*".into();
+        assert!(!condition.matches_with_origin(file, Some("cdn.example.test")));
+        assert!(condition.matches_with_origin(Path::new("new.tar.gz"), Some("example.test")));
+        condition.pattern = "[".into();
+        assert!(condition.validate().is_err());
+        assert!(!condition.matches_with_origin(Path::new("new.tar.gz"), Some("example.test")));
+    }
+    #[test]
     fn precise_rules_win_and_conditions_are_combined() {
         let mut config = Config::initial();
         let mut rule = config.rules[0].clone();
@@ -3060,9 +3393,8 @@ mod tests {
         );
         assert!(config.decision(Path::new("Screenshot01.zip")).is_none());
         config.exclusions.push(Condition {
-            extensions: vec![],
             pattern: "Screenshot*".into(),
-            domain: String::new(),
+            ..Condition::default()
         });
         assert!(config.decision(Path::new("Screenshot01.png")).is_none());
     }
@@ -3182,6 +3514,291 @@ mod tests {
         assert!(engine.persist(config).is_err());
     }
     #[test]
+    fn replacement_mount_point_cannot_clear_queue_protections() {
+        let (temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let restored = root.join("restored.png");
+        let later = root.join("later.png");
+        fs::write(&restored, b"old").unwrap();
+        let id = ready(&mut engine);
+        engine.move_one(&id, "Pictures").unwrap();
+        engine.undo(1).unwrap();
+        fs::write(&later, b"hold").unwrap();
+        engine.scan_at(Instant::now()).unwrap();
+        let id = engine
+            .queue
+            .iter()
+            .find(|row| row["name"] == "later.png")
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(
+            command(&mut engine, json!({"op":"defer","id":id}))["error"],
+            ""
+        );
+        let mut cfg = engine.config.clone();
+        cfg.mode = "automatic".into();
+        engine.persist(cfg).unwrap();
+        let now = Instant::now();
+        engine.tick_at(now).unwrap();
+        assert!(engine.is_deferred(&later).unwrap());
+        assert_eq!(engine.queue[0]["manual_only"], true);
+        let parked = temp.path().join("offline");
+        fs::rename(&root, &parked).unwrap();
+        fs::create_dir(&root).unwrap();
+        let replacement = root.join("other.png");
+        fs::write(&replacement, b"other volume").unwrap();
+        drop(engine);
+        let mut engine =
+            Engine::open(&temp.path().join("config"), &temp.path().join("state")).unwrap();
+        engine.tick_at(now + Duration::from_secs(5)).unwrap();
+        assert_eq!(engine.source_errors.len(), 1);
+        assert!(engine.queue.is_empty());
+        fs::remove_file(replacement).unwrap();
+        engine.tick_at(now + Duration::from_secs(6)).unwrap();
+        assert_eq!(engine.source_errors.len(), 1);
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&parked, &root).unwrap();
+        engine.tick_at(now + Duration::from_secs(10)).unwrap();
+        engine.tick_at(now + Duration::from_secs(71)).unwrap();
+        assert!(engine.source_errors.is_empty());
+        assert!(restored.exists() && later.exists());
+        assert!(engine.is_deferred(&later).unwrap());
+        assert_eq!(engine.queue[0]["manual_only"], true);
+    }
+    #[test]
+    fn disconnected_category_keeps_its_saved_volume() {
+        let (temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let folder = temp.path().join("Photos");
+        fs::create_dir(&folder).unwrap();
+        let mut cfg = engine.config.clone();
+        cfg.categories[0].folder = folder.to_str().unwrap().into();
+        engine.persist(cfg).unwrap();
+        let saved = engine.config.categories[0].volume.clone();
+        let parked = temp.path().join("offline");
+        fs::rename(&folder, &parked).unwrap();
+        let mut cfg = engine.config.clone();
+        cfg.language = "en".into();
+        engine.persist(cfg).unwrap();
+        assert_eq!(engine.config.categories[0].volume, saved);
+        assert!(engine.resolve_destination(&root, &folder, true).is_err());
+        assert!(!folder.exists());
+        fs::rename(&parked, &folder).unwrap();
+        assert_eq!(
+            engine.resolve_destination(&root, &folder, true).unwrap().0,
+            folder
+        );
+    }
+    #[test]
+    fn settings_writes_reject_a_switched_directory() {
+        let (temp, mut engine) = fixture();
+        let config = temp.path().join("config");
+        let other = temp.path().join("Other");
+        fs::create_dir(&other).unwrap();
+        let important = other.join("settings.json");
+        fs::write(&important, b"my other settings").unwrap();
+        fs::rename(&config, temp.path().join("offline")).unwrap();
+        std::os::unix::fs::symlink(&other, &config).unwrap();
+        let mut cfg = engine.config.clone();
+        cfg.language = "en".into();
+        assert!(engine.write_settings(&cfg).is_err());
+        assert!(engine.persist(cfg).is_err());
+        assert_eq!(fs::read(&important).unwrap(), b"my other settings");
+    }
+    #[test]
+    fn saving_settings_does_not_truncate_a_leftover_hardlink() {
+        let (temp, engine) = fixture();
+        let other = temp.path().join("document");
+        fs::write(&other, b"unrelated data").unwrap();
+        fs::hard_link(&other, temp.path().join("config/settings.json.new")).unwrap();
+        engine.write_settings(&engine.config).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"unrelated data");
+    }
+
+    #[test]
+    fn bound_category_and_season_cannot_be_redirected_by_symlinks() {
+        use std::os::unix::fs::symlink;
+        let (temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let photos = temp.path().join("Photos");
+        let other = temp.path().join("Other");
+        fs::create_dir(&photos).unwrap();
+        fs::create_dir(&other).unwrap();
+        let mut config = engine.config.clone();
+        config.categories[0].folder = photos.to_str().unwrap().into();
+        engine.persist(config).unwrap();
+        let season = photos.join("Season 01");
+        symlink(&other, &season).unwrap();
+        assert!(engine.resolve_destination(&root, &season, true).is_err());
+        fs::remove_file(&season).unwrap();
+        fs::remove_dir(&photos).unwrap();
+        symlink(&other, &photos).unwrap();
+
+        // A mode change also persists all categories.
+        let mut config = engine.config.clone();
+        config.mode = "automatic".into();
+        engine.persist(config).unwrap();
+        assert_eq!(Path::new(&engine.config.categories[0].folder), photos);
+        assert!(engine.resolve_destination(&root, &season, true).is_err());
+        let file = root.join("test.png");
+        fs::write(&file, b"photo").unwrap();
+        ready(&mut engine);
+        assert_eq!(engine.automatic_moves().unwrap(), 0);
+        assert!(file.is_file());
+        assert!(!other.join("test.png").exists());
+        let token = ready(&mut engine);
+        engine.move_one(&token, other.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read(other.join("test.png")).unwrap(), b"photo");
+    }
+
+    #[test]
+    fn bundles_cannot_contain_settings_or_history() {
+        for nested in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path();
+            let (cfg, data) = if nested {
+                (root.join("ConfigDir/config"), root.join("StateDir/state"))
+            } else {
+                (root.join("ConfigDir"), root.join("StateDir"))
+            };
+            let mut engine = Engine::open(&cfg, &data).unwrap();
+            let mut config = engine.config.clone();
+            config.root = root.to_path_buf();
+            engine.persist(config).unwrap();
+            for name in ["ConfigDir", "StateDir"] {
+                let folder = root.join(name);
+                let reply = command(&mut engine, json!({"op":"add_directory","path":folder}));
+                assert_ne!(reply["error"], "");
+                assert!(!engine.directories.contains(&folder));
+                assert!(engine.validate_location(&folder, true).is_err());
+            }
+            assert!(engine.resolve_destination(root, &cfg, true).is_err());
+            let other = root.join("Game");
+            fs::create_dir(&other).unwrap();
+            let reply = command(&mut engine, json!({"op":"add_directory","path":other}));
+            assert_eq!(reply["error"], "");
+            let id = ready(&mut engine);
+            engine.move_one(&id, "Sorted").unwrap();
+            assert!(root.join("Sorted/Game").is_dir());
+            assert!(cfg.join("settings.json").is_file());
+            assert!(data.join("history.sqlite3").is_file());
+        }
+    }
+
+    #[test]
+    fn sandboxed_instance_also_protects_the_host_bridge_and_settings() {
+        let (_temp, mut engine) = fixture();
+        engine._shared_lock = Some(tempfile::tempfile().unwrap());
+        for base in [
+            crate::browser_bridge::host_config_dir(),
+            crate::browser_bridge::host_data_local_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let dir = base.join("downloads-triage");
+            assert!(engine.validate_location(&dir, true).is_err());
+            assert!(engine.validate_location(&base, true).is_err());
+            assert!(engine
+                .validate_location(&dir.join("browser-bridge"), false)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn aria2_marker_blocks_sorting_and_resets_the_stability_timer() {
+        let (_temp, mut engine) = fixture();
+        engine.config.mode = "automatic".into();
+        let root = engine.config.root.clone();
+        let file = root.join("file.png");
+        let marker = root.join("file.png.aria2");
+        fs::write(&file, b"download").unwrap();
+        fs::write(&marker, b"paused").unwrap();
+        let now = Instant::now();
+        for elapsed in [0, 61, 190] {
+            engine.tick_at(now + Duration::from_secs(elapsed)).unwrap();
+            assert_eq!(engine.queue.len(), 1);
+            assert_eq!(engine.queue[0]["ready"], false);
+            assert!(file.is_file() && marker.is_file());
+        }
+        fs::remove_file(marker).unwrap();
+        for elapsed in [260, 319] {
+            engine.tick_at(now + Duration::from_secs(elapsed)).unwrap();
+            assert!(file.is_file());
+        }
+        engine.tick_at(now + Duration::from_secs(320)).unwrap();
+        assert!(root.join("Картинки/file.png").is_file());
+    }
+
+    #[test]
+    fn resumed_download_invalidates_a_previous_move_confirmation() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join("photo.png");
+        let marker = root.join("photo.png.aria2");
+        fs::write(&file, b"paused").unwrap();
+        let id = ready(&mut engine);
+        let preview = command(
+            &mut engine,
+            json!({"op":"plan_move","items":[{"id":id,"folder":"Sorted"}]}),
+        );
+        assert_eq!(preview["error"], "");
+        fs::write(&marker, b"file").unwrap();
+        let now = Instant::now();
+        engine.scan_at(now + Duration::from_secs(90)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+        fs::remove_file(marker).unwrap();
+        engine.scan_at(now + Duration::from_secs(91)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+        let result = command(
+            &mut engine,
+            json!({"op":"apply_move","id":preview["plan"]["id"]}),
+        );
+        assert_ne!(result["error"], "");
+        assert!(file.exists());
+    }
+    #[test]
+    fn unfinished_nested_download_blocks_a_folder_until_stable() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let folder = root.join("Game");
+        let files = folder.join("data");
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("photo.png"), b"paused").unwrap();
+        fs::write(files.join("photo.png.aria2"), b"marker").unwrap();
+        let response = command(&mut engine, json!({"op":"add_directory","path":folder}));
+        assert_eq!(response["error"], "");
+        let now = Instant::now();
+        engine.scan_at(now + Duration::from_secs(61)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+        fs::remove_file(files.join("photo.png.aria2")).unwrap();
+        engine.scan_at(now + Duration::from_secs(62)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+        engine.scan_at(now + Duration::from_secs(123)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], true);
+        fs::write(files.join("second.crdownload"), b"browser").unwrap();
+        engine.scan_at(now + Duration::from_secs(124)).unwrap();
+        engine.scan_at(now + Duration::from_secs(185)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+    }
+
+    #[test]
+    fn aria2_marker_created_after_preview_stops_the_move() {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join("file.png");
+        fs::write(&file, b"payload").unwrap();
+        let token = ready(&mut engine);
+        let plan = engine
+            .plan_group(&token, "Pictures", &mut HashSet::new(), false)
+            .unwrap();
+        fs::write(root.join("file.png.ArIA2"), b"paused").unwrap();
+        let batch = engine.new_batch().unwrap();
+        assert!(engine.execute_groups(&[plan], batch).is_err());
+        assert!(file.is_file());
+        assert!(!root.join("Pictures").exists());
+    }
+    #[test]
     fn hidden_files_are_controlled_by_editable_exclusions() {
         let (_temp, mut engine) = fixture();
         fs::write(engine.config.root.join(".hidden.png"), b"data").unwrap();
@@ -3266,6 +3883,46 @@ mod tests {
         );
         assert!(!root.join("Скриншоты").exists());
     }
+    #[test]
+    fn only_new_distinguishes_a_reused_inode_after_upgrading_the_journal() {
+        let (temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join("existing.png");
+        fs::write(&file, b"old").unwrap();
+        let mut cfg = engine.config.clone();
+        cfg.only_new = true;
+        engine.persist(cfg).unwrap();
+        engine
+            .db
+            .execute("ALTER TABLE existing_files DROP COLUMN created_ns", [])
+            .unwrap();
+        drop(engine);
+        let mut engine =
+            Engine::open(&temp.path().join("config"), &temp.path().join("state")).unwrap();
+        ready(&mut engine);
+        assert_eq!(engine.queue[0]["manual_only"], true);
+        let birth = created_ns(&fs::metadata(&file).unwrap());
+        let recorded: Option<i64> = engine
+            .db
+            .query_row("SELECT created_ns FROM existing_files", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recorded, birth);
+        fs::write(&file, b"edited in place").unwrap();
+        ready(&mut engine);
+        assert_eq!(engine.queue[0]["manual_only"], true);
+        if birth.is_some() {
+            // Model a different file that inherited both the path and the old inode.
+            engine
+                .db
+                .execute("UPDATE existing_files SET created_ns=created_ns-1", [])
+                .unwrap();
+            ready(&mut engine);
+            assert_eq!(engine.queue[0]["manual_only"], false);
+        }
+    }
+
     #[test]
     fn backlog_protection_survives_restart_and_disabling_requests_preview() {
         let (temp, mut engine) = fixture();
@@ -3490,6 +4147,93 @@ mod tests {
         assert_eq!(fs::read(dest.join("backup (2).tar.gz")).unwrap(), b"new");
     }
     #[test]
+    fn defer_and_undo_follow_edits_but_not_replacements_between_scans() {
+        let (temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let restored = root.join("image.png");
+        let deferred = root.join("later.txt");
+        fs::write(&restored, b"photo").unwrap();
+        let token = ready(&mut engine);
+        engine.move_one(&token, "Pictures").unwrap();
+        engine.undo(1).unwrap();
+        fs::write(&deferred, b"original").unwrap();
+        ready(&mut engine);
+        let token = engine
+            .queue
+            .iter()
+            .find(|row| row["name"] == "later.txt")
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(
+            command(&mut engine, json!({"op":"defer","id":token}))["error"],
+            ""
+        );
+        fs::write(&deferred, b"ordinary edit").unwrap();
+        fs::write(&restored, b"edited").unwrap();
+        drop(engine);
+        let mut engine =
+            Engine::open(&temp.path().join("config"), &temp.path().join("state")).unwrap();
+        ready(&mut engine);
+        assert_eq!(engine.queue.len(), 1);
+        assert_eq!(engine.queue[0]["name"], "image.png");
+        assert_eq!(engine.queue[0]["manual_only"], true);
+        assert!(engine.is_deferred(&deferred).unwrap());
+        for path in [&restored, &deferred] {
+            let replacement = root.join("new.part");
+            fs::write(&replacement, b"new file").unwrap();
+            fs::rename(replacement, path).unwrap();
+        }
+        ready(&mut engine);
+        assert_eq!(engine.queue.len(), 2);
+        assert!(engine.queue.iter().all(|row| row["manual_only"] == false));
+        assert!(!engine.is_deferred(&deferred).unwrap());
+    }
+
+    #[test]
+    fn legacy_queue_marks_protect_existing_files_and_allow_future_replacements() {
+        let (temp, engine) = fixture();
+        let root = engine.config.root.clone();
+        let config = temp.path().join("config");
+        let state = temp.path().join("state");
+        drop(engine);
+        let legacy = Connection::open(state.join("history.sqlite3")).unwrap();
+        legacy
+            .execute_batch(
+                "ALTER TABLE manual_only DROP COLUMN identity;
+                              ALTER TABLE deferred DROP COLUMN identity;",
+            )
+            .unwrap();
+        for table in ["deferred", "manual_only"] {
+            let file = root.join(format!("{table}.png"));
+            fs::write(&file, b"old file").unwrap();
+            legacy
+                .execute(
+                    &format!("INSERT INTO {table}(path) VALUES(?1)"),
+                    [bytes(&file)],
+                )
+                .unwrap();
+        }
+        drop(legacy);
+        let mut engine = Engine::open(&config, &state).unwrap();
+        engine.config.mode = "automatic".into();
+        let now = Instant::now();
+        engine.tick_at(now).unwrap();
+        engine.tick_at(now + Duration::from_secs(61)).unwrap();
+        assert!(engine.history().unwrap().is_empty());
+        assert_eq!(engine.queue.len(), 1);
+        assert_eq!(engine.queue[0]["manual_only"], true);
+        drop(engine);
+        let mut engine = Engine::open(&config, &state).unwrap();
+        for name in ["deferred.png", "manual_only.png"] {
+            let replacement = root.join("new.part");
+            fs::write(&replacement, b"new").unwrap();
+            fs::rename(replacement, root.join(name)).unwrap();
+        }
+        ready(&mut engine);
+        assert_eq!(engine.queue.len(), 2);
+        assert!(engine.queue.iter().all(|row| row["manual_only"] == false));
+    }
+    #[test]
     fn stale_deferred_and_manual_only_entries_are_pruned_when_removed() {
         let (_temp, mut engine) = fixture();
         let root = engine.config.root.clone();
@@ -3521,10 +4265,74 @@ mod tests {
         assert!(engine.queue.iter().all(|row| row["manual_only"] == false));
     }
     #[test]
+    fn cross_device_cleanup_handles_hard_links_in_a_bundle() {
+        let (_temp, mut engine) = fixture();
+        let other = other_device();
+        let folder = engine.config.root.join("Game");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.bin"), b"shared").unwrap();
+        fs::hard_link(folder.join("a.bin"), folder.join("b.bin")).unwrap();
+        command(&mut engine, json!({"op":"add_directory","path":folder}));
+        let id = ready(&mut engine);
+        engine
+            .move_one(&id, other.path().to_str().unwrap())
+            .unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read_dir(&engine.config.root).unwrap().count(), 0);
+        assert_eq!(
+            fs::read(other.path().join("Game/a.bin")).unwrap(),
+            b"shared"
+        );
+        assert_eq!(
+            fs::read(other.path().join("Game/b.bin")).unwrap(),
+            b"shared"
+        );
+    }
+    #[test]
+    fn bundle_undo_checks_nested_contents_before_restoring_any_member() {
+        let (_temp, mut engine) = fixture();
+        let folder = engine.config.root.join("Game");
+        let file = engine.config.root.join("data.bin");
+        fs::create_dir_all(folder.join("data")).unwrap();
+        fs::write(folder.join("data/save"), b"before").unwrap();
+        fs::write(&file, b"another").unwrap();
+        command(&mut engine, json!({"op":"add_directory","path":folder}));
+        ready(&mut engine);
+        let selections = engine
+            .queue
+            .iter()
+            .map(|row| json!({"id":row["id"],"folder":"Sorted"}))
+            .collect::<Vec<_>>();
+        assert_eq!(engine.queue[0]["name"], "Game");
+        let plan = command(
+            &mut engine,
+            json!({"op":"plan_move","items":selections,"bundle":true}),
+        );
+        let moved = command(
+            &mut engine,
+            json!({"op":"apply_move","id":plan["plan"]["id"]}),
+        );
+        assert_eq!(moved["error"], "");
+        fs::write(engine.config.root.join("Sorted/Game/data/save"), b"after!").unwrap();
+        let (n, errs) = engine.undo_selection(1, false).unwrap();
+        assert_eq!(n, 0);
+        assert!(!errs.is_empty());
+        assert!(!file.exists() && !folder.exists());
+        assert_eq!(
+            fs::read(engine.config.root.join("Sorted/data.bin")).unwrap(),
+            b"another"
+        );
+        assert_eq!(
+            fs::read(engine.config.root.join("Sorted/Game/data/save")).unwrap(),
+            b"after!"
+        );
+    }
+
+    #[test]
     fn read_only_directory_bundle_moves_across_devices() {
         use std::os::unix::fs::PermissionsExt;
         let (_temp, mut engine) = fixture();
-        let other = TempDir::new_in("/dev/shm").unwrap();
+        let other = other_device();
         let folder = other.path().join("archive");
         fs::create_dir(&folder).unwrap();
         let root = engine.config.root.clone();
@@ -3542,7 +4350,11 @@ mod tests {
             fs::read(folder.join("ReadOnlyGame/locked/data.bin")).unwrap(),
             b"assets"
         );
-        payload::remove_tree(&folder.join("ReadOnlyGame")).unwrap();
+        fs::set_permissions(
+            folder.join("ReadOnlyGame/locked"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
     }
     #[test]
     fn directory_tree_manifest_detects_nested_file_edits_after_rename() {
@@ -3618,8 +4430,8 @@ mod tests {
     fn domain_condition_matches_exact_and_subdomains() {
         let condition = Condition {
             extensions: vec!["zip".into()],
-            pattern: String::new(),
             domain: "nexusmods.com".into(),
+            ..Condition::default()
         };
         assert!(condition.validate().is_ok());
         assert!(condition.matches_with_origin(Path::new("mod.zip"), Some("nexusmods.com")));
@@ -3627,9 +4439,8 @@ mod tests {
         assert!(!condition.matches_with_origin(Path::new("mod.zip"), Some("evilnexusmods.com")));
         assert!(!condition.matches_with_origin(Path::new("mod.zip"), None));
         let bad = Condition {
-            extensions: vec![],
-            pattern: String::new(),
             domain: "https://nexusmods.com".into(),
+            ..Condition::default()
         };
         assert!(bad.validate().is_err());
     }
@@ -3703,6 +4514,111 @@ mod tests {
         assert!(!file.exists());
     }
     #[test]
+    fn trash_preview_tracks_changes_to_subtitles_across_scans() {
+        let (_temp, mut engine) = fixture();
+        let video = engine.config.root.join("Show.mkv");
+        let subtitle = engine.config.root.join("Show.ru.srt");
+        fs::write(&video, b"video").unwrap();
+        let first = ready(&mut engine);
+        assert_eq!(
+            engine
+                .trash_selection(std::slice::from_ref(&first))
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(&subtitle, b"text").unwrap();
+        let second = ready(&mut engine);
+        assert_ne!(first, second);
+        assert!(engine.trash_selection(&[first]).is_err());
+        assert_eq!(
+            engine
+                .trash_selection(std::slice::from_ref(&second))
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(second, ready(&mut engine));
+        fs::write(&subtitle, b"replacement").unwrap();
+        let third = ready(&mut engine);
+        assert_ne!(second, third);
+        assert!(engine.trash_selection(&[second]).is_err());
+        fs::remove_file(&subtitle).unwrap();
+        let fourth = ready(&mut engine);
+        assert!(engine.trash_selection(&[third]).is_err());
+        assert_eq!(engine.trash_selection(&[fourth]).unwrap().len(), 1);
+        assert_eq!(fs::read(video).unwrap(), b"video");
+    }
+
+    #[test]
+    fn trash_and_subsequent_scan_detect_edits_below_a_bundle_root() {
+        let (_temp, mut engine) = fixture();
+        let folder = engine.config.root.join("Game");
+        let file = folder.join("data/save");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"before").unwrap();
+        command(&mut engine, json!({"op":"add_directory","path":folder}));
+        let first = ready(&mut engine);
+        fs::write(&file, b"after!").unwrap();
+        assert!(engine
+            .trash_selection(std::slice::from_ref(&first))
+            .is_err());
+        engine.scan_at(Instant::now()).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+        let next = ready(&mut engine);
+        assert_ne!(next, first);
+        assert!(engine.trash_selection(&[first]).is_err());
+        assert!(engine.trash_selection(std::slice::from_ref(&next)).is_ok());
+        fs::write(folder.join("data/new"), b"late arrival").unwrap();
+        assert!(engine.trash_selection(&[next]).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"after!");
+    }
+
+    #[test]
+    fn undo_counts_include_the_whole_batch_but_only_remaining_moves() {
+        let (_temp, mut engine) = fixture();
+        let batch = engine.new_batch().unwrap();
+        let root = engine.config.root.clone();
+        let out = root.join("out");
+        fs::create_dir(&out).unwrap();
+        let volume = volume_id(&root).unwrap();
+        let tx = engine.db.transaction().unwrap();
+        for n in 1..=502 {
+            let source = root.join(n.to_string());
+            let target = out.join(n.to_string());
+            fs::write(&target, b"x").unwrap();
+            let snapshot = Snapshot::read(&target).unwrap();
+            tx.execute(
+                "INSERT INTO operations(id,source,destination,snapshot,state)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    n,
+                    bytes(&source),
+                    bytes(&target),
+                    serde_json::to_string(&snapshot).unwrap(),
+                    if n == 501 { "undone" } else { "moved" }
+                ],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO batch_members(operation,batch,group_head,original_device)
+                 VALUES(?1,?2,?3,?4)",
+                params![n, batch, if n > 500 { 500 } else { n }, volume],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let history = engine.history().unwrap();
+        assert_eq!(history.len(), 500);
+        assert_eq!(history[0]["batch_count"], 501);
+        assert_eq!(history[0]["group_size"], 2);
+        let (count, errors) = engine.undo_selection(batch, true).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(count, 501);
+        assert_eq!(engine.history().unwrap()[0]["batch_count"], 0);
+    }
+
+    #[test]
     fn trash_rejects_unready_file_without_deleting() {
         let (_temp, mut engine) = fixture();
         let file = engine.config.root.join("fresh.bin");
@@ -3764,8 +4680,8 @@ mod tests {
         let mut config = engine.config.clone();
         config.exclusions.push(Condition {
             extensions: vec!["srt".into()],
-            pattern: String::new(),
             domain: "ignored-subs.example".into(),
+            ..Condition::default()
         });
         config.rules.insert(
             0,
@@ -3774,8 +4690,7 @@ mod tests {
                 name: "Videos".into(),
                 condition: Condition {
                     extensions: vec!["mkv".into()],
-                    pattern: String::new(),
-                    domain: String::new(),
+                    ..Condition::default()
                 },
                 category_id: "pictures".into(),
                 action: "move".into(),
@@ -3862,7 +4777,7 @@ mod tests {
 
         let db = Connection::open(engine.state_directory.join("download-origins.sqlite3")).unwrap();
         let moved_snap = Snapshot::read(&moved).unwrap();
-        let title = download_origin::title_for_file(&db, &moved, &moved_snap.stamp);
+        let title = download_origin::title_for_file(&db, &moved, &moved_snap);
         assert_eq!(title.as_deref(), Some("Gallery clip"));
         let hidden_rows: i64 = db
             .query_row("SELECT count(*) FROM download_hidden", [], |row| row.get(0))
@@ -3889,8 +4804,7 @@ mod tests {
                 name: "Anime".into(),
                 condition: Condition {
                     extensions: vec!["mp4".into()],
-                    pattern: String::new(),
-                    domain: String::new(),
+                    ..Condition::default()
                 },
                 category_id: "pictures".into(),
                 action: "move".into(),

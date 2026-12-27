@@ -178,38 +178,37 @@
         return map;
     }
 
+    const qualityPrefix = "[_-]*(?:(?:(?:240|360|480|540|720|1080|1440|2160)p?|sd|hd|fhd|uhd)[_-]+)*";
+    const videoExtension = /\.(?:mp4|mkv|webm|avi|mov|m4v|ts|mpg|flv|wmv|m3u8)$/i;
+    const downloadStem = new RegExp(`^${qualityPrefix}(\\d{5,})(?:\\s*\\(\\d+\\))?$`, "i");
+
+    function videoIdFromName(name) {
+        return name.trim().replace(videoExtension, "").match(downloadStem)?.[1] || "";
+    }
+
+    function videoIdFromUrl(url) {
+        if (typeof url !== "string" || /^blob:/i.test(url)) return "";
+        return videoIdFromName(url.split(/[?#]/, 1)[0].split("/").pop());
+    }
+
+    function mediaIdsForLink(el) {
+        const name = (el?.getAttribute?.("download") || "").split("/").pop().trim();
+        if (name.includes(".") && !videoExtension.test(name)) return [];
+        const url = el?.getAttribute?.("href") || el?.getAttribute?.("src");
+        return [videoIdFromUrl(url), videoIdFromName(name)].filter(Boolean);
+    }
+
     function collectFrameDownloadIds() {
         const ids = new Set();
-        const qualityPrefix = "(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?";
-        const urlRe = new RegExp(
-            `\\/[_-]?${qualityPrefix}(\\d{5,})(?:\\.(?:mp4|mkv|webm|avi|m3u8)|[?#]|$)`,
-            "gi"
-        );
-        const fileRe = new RegExp(
-            `^[_-]?${qualityPrefix}(\\d{5,})(?:\\s*\\(\\d+\\))?(?:\\.(?:mp4|mkv|webm|avi|m3u8))?$`,
-            "i"
-        );
-        const addFrom = value => {
-            const text = String(value || "");
-            urlRe.lastIndex = 0;
-            let m;
-            while ((m = urlRe.exec(text)) !== null) {
-                ids.add(m[1]);
-            }
-        };
-        const addFilename = value => {
-            const base = String(value || "").split("/").pop() || "";
-            const m = base.match(fileRe);
-            if (m) ids.add(m[1]);
-        };
         for (const el of document.querySelectorAll("a[href], a[download], source[src], video[src]")) {
-            addFrom(el.getAttribute?.("href") || el.getAttribute?.("src") || "");
-            addFilename(el.getAttribute?.("download") || "");
+            for (const id of mediaIdsForLink(el)) ids.add(id);
         }
         for (const script of document.querySelectorAll("script:not([src])")) {
             const text = script.textContent || "";
-            if (text.includes(".mp4") || text.includes("720") || text.includes("480") || text.includes("WEBSEEDS")) {
-                addFrom(text);
+            for (const [, url] of text.matchAll(/["'`]([^"'\s`]+)(?=["'`])/g)) {
+                if (!url.includes("/")) continue;
+                const id = videoIdFromUrl(url);
+                if (id) ids.add(id);
             }
             const idMatch = text.match(/\bID\s*=\s*["']?(\d{5,})["']?/);
             if (idMatch) ids.add(idMatch[1]);
@@ -321,12 +320,7 @@
     document.addEventListener("click", event => {
         if (!isTopFrame) {
             const link = event.target?.closest?.("a[href]");
-            const href = link?.getAttribute?.("href") || "";
-            const downloadName = link?.getAttribute?.("download") || "";
-            const id = /^blob:/i.test(href)
-                ? extractNumericId(downloadName)
-                : (extractNumericId(href) || extractNumericId(downloadName));
-            reportFrame(id);
+            reportFrame(mediaIdsForLink(link)[0]);
             return;
         }
         const target = event.target?.closest?.(".epizode, #items div, #items span, #items a, button, a");

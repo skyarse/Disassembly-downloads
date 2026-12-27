@@ -16,7 +16,7 @@ const WRAPPER_MARKER: &str = "# downloads-triage-browser-bridge";
 use crate::core::{download_origin, reverse_download};
 
 const MAX_MESSAGE_SIZE: usize = 256 * 1024;
-const MAX_RESPONSE_SIZE: usize = 900 * 1024;
+pub(crate) const MAX_RESPONSE_SIZE: usize = 900 * 1024;
 const SOCKET_PROXY_PY: &str = r#"import socket, struct, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5)
@@ -70,6 +70,8 @@ enum Query {
         page: String,
         #[serde(default)]
         candidates: Vec<reverse_download::Candidate>,
+        #[serde(default)]
+        legacy_before: Option<i64>,
     },
     ShowDownload {
         #[serde(default)]
@@ -698,8 +700,13 @@ fn handle(request: Request) -> Result<Value> {
             )?;
             Ok(json!({"ok": true}))
         }
-        Request::Query(Query::ListDownloads { page, candidates }) => {
-            let mut result = serde_json::to_value(reverse_download::list(&page, &candidates)?)?;
+        Request::Query(Query::ListDownloads {
+            page,
+            candidates,
+            legacy_before,
+        }) => {
+            let mut result =
+                serde_json::to_value(reverse_download::list(&page, &candidates, legacy_before)?)?;
             result["ok"] = json!(true);
             Ok(result)
         }
@@ -718,7 +725,9 @@ fn handle(request: Request) -> Result<Value> {
             Ok(json!({"ok": true}))
         }
         Request::Query(Query::OpenApp) => {
-            let _ = crate::ipc::try_show_running();
+            crate::ipc::show_or_launch(&bridge_directory()?, &executable()?).with_context(
+                || crate::i18n::text(crate::i18n::configured_language(), "err.open_app"),
+            )?;
             Ok(json!({"ok": true}))
         }
     }

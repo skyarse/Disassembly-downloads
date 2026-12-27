@@ -71,6 +71,12 @@ SortBox keeps the existing Flatpak ID, release filenames, browser extension IDs,
 - Settings export requires a new filename and never overwrites existing files. Import validates the JSON before replacing settings and resets sorting to manual mode.
 - To back up history, quit the app from the tray and copy the entire data directory.
 
+## Interrupted transfers and disconnected drives
+
+The `dev` build checks the contents of a cross-drive copy before removing the original. If the check fails, inspect both paths in History, including any hidden `.part` file or folder, before retrying. Keep both versions until you have verified which files you need. A drive that cannot safely rename files without overwriting an existing name will stop the transfer.
+
+If a watched folder is replaced while a drive is disconnected, SortBox pauses that folder and keeps its deferred and restored items. Reconnect the original drive to resume. To intentionally watch a different folder at the same path, remove the old folder from Settings and save before adding the replacement. For the main folder, select a different folder and save first.
+
 ## License
 
 Licensed under [GPL-3.0-only](LICENSE). CXX-Qt is licensed under MIT / Apache-2.0, and Qt is licensed under the terms of its respective modules. Bundled third-party license notices are included inside the AppImage.

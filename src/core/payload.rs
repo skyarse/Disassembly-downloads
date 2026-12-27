@@ -1,10 +1,13 @@
-use super::{bytes, sync_dir, Snapshot, Stamp};
+use super::{bytes, download_origin, sync_dir, Snapshot, Stamp};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -15,7 +18,7 @@ struct TreeEntry {
     stamp: Stamp,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TreeManifest {
     entries: Vec<TreeEntry>,
 }
@@ -71,6 +74,12 @@ pub(super) fn tree_manifest(path: &Path) -> Result<TreeManifest> {
 }
 
 impl TreeManifest {
+    pub(super) fn has_active_download(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| !entry.directory && super::temporary(&entry.relative))
+    }
+
     pub(super) fn verify(&self, path: &Path, allow_root_ctime_change: bool) -> Result<()> {
         let current = tree_manifest(path)?;
         ensure!(
@@ -94,6 +103,82 @@ impl TreeManifest {
                     && stamp_matches,
                 "Исходник изменился"
             );
+        }
+        Ok(())
+    }
+
+    // Never recursively delete a live tree. Only entries in the verified copy may
+    // be unlinked, and a late addition makes remove_dir fail without deleting it.
+    pub(super) fn remove_copied(
+        &self,
+        holding: &Path,
+        destination: &Path,
+        copied: &Self,
+    ) -> Result<()> {
+        ensure!(
+            self.entries.len() == copied.entries.len()
+                && self
+                    .entries
+                    .iter()
+                    .zip(&copied.entries)
+                    .all(|(a, b)| a.relative == b.relative && a.directory == b.directory),
+            "Состав копии изменился"
+        );
+        self.verify(holding, true)?;
+        copied.verify(destination, false)?;
+        for entry in self.entries.iter().filter(|entry| entry.directory) {
+            let path = holding.join(&entry.relative);
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)?;
+            let meta = dir.metadata()?;
+            ensure!(entry.stamp.same_file(&Stamp::of(&meta)), "Папка изменилась");
+            let mode = meta.mode() & 0o777;
+            if mode & 0o700 != 0o700 {
+                dir.set_permissions(fs::Permissions::from_mode(mode | 0o700))?;
+            }
+        }
+        let mut unlinked = std::collections::HashSet::new();
+        for (original, copy) in self.entries.iter().zip(&copied.entries).rev() {
+            let path = holding.join(&original.relative);
+            let target = destination.join(&original.relative);
+            let saved = fs::symlink_metadata(&target)?;
+            ensure!(copy.stamp == Stamp::of(&saved), "Копия изменилась");
+            let meta = fs::symlink_metadata(&path)?;
+            if original.directory {
+                // Removing known children changes the parent times and size.
+                ensure!(
+                    meta.is_dir() && original.stamp.same_file(&Stamp::of(&meta)),
+                    "Папка изменилась"
+                );
+                fs::remove_dir(&path)?;
+            } else {
+                let key = (meta.dev(), meta.ino());
+                let current = Stamp::of(&meta);
+                // Removing another name for this inode changes ctime. Only
+                // tolerate that change after verifying the remaining bytes.
+                let linked = unlinked.contains(&key) && original.stamp.same_file(&current);
+                if linked && current != original.stamp {
+                    let source = Snapshot::read(&path)?;
+                    let saved = Snapshot::read(&target)?;
+                    ensure!(
+                        source.stamp == current
+                            && saved.stamp == copy.stamp
+                            && source.same_payload(&saved),
+                        "Файл изменился"
+                    );
+                } else {
+                    ensure!(
+                        meta.is_file() && original.stamp == current,
+                        "Файл изменился"
+                    );
+                }
+                fs::remove_file(&path)?;
+                if meta.nlink() > 1 {
+                    unlinked.insert(key);
+                }
+            }
         }
         Ok(())
     }
@@ -180,37 +265,46 @@ fn best_effort_metadata(file: &File, metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn make_writable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if !metadata.is_dir() {
-        return;
-    }
-    let mode = metadata.mode() & 0o777;
-    if mode & 0o700 != 0o700 {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
-    }
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            make_writable(&entry.path());
+// Copy only the two URL attributes understood by Dolphin. Some file systems
+// have no user xattrs. As when recording a download, these hints are optional.
+fn copy_origin_attributes(source: &File, target: &File) {
+    for name in [c"user.xdg.origin.url", c"user.xdg.referrer.url"] {
+        let mut value = [0u8; 16384];
+        let count = unsafe {
+            libc::fgetxattr(
+                source.as_raw_fd(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        if count <= 0 {
+            continue;
+        }
+        let Ok(url) = std::str::from_utf8(&value[..count as usize]) else {
+            continue;
+        };
+        if !download_origin::web_url(url).is_empty() {
+            unsafe {
+                libc::fsetxattr(
+                    target.as_raw_fd(),
+                    name.as_ptr(),
+                    url.as_ptr().cast(),
+                    url.len(),
+                    0,
+                );
+            }
         }
     }
 }
 
-pub(super) fn remove_tree(path: &Path) -> io::Result<()> {
-    make_writable(path);
-    fs::remove_dir_all(path)
-}
-
-fn copy_regular(source: &Path, mut target: File) -> Result<String> {
+fn copy_regular(source: &Path, target: &mut File) -> Result<()> {
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(source)?;
     let before = source.metadata()?;
     ensure!(before.is_file(), "Разрешены только обычные файлы");
-    let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let count = match source.read(&mut buffer) {
@@ -219,16 +313,16 @@ fn copy_regular(source: &Path, mut target: File) -> Result<String> {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         };
-        digest.update(&buffer[..count]);
         target.write_all(&buffer[..count])?;
     }
     ensure!(
         Stamp::of(&source.metadata()?) == Stamp::of(&before),
         "Исходник изменился при копировании"
     );
-    best_effort_metadata(&target, &before)?;
+    copy_origin_attributes(&source, target);
+    best_effort_metadata(target, &before)?;
     target.sync_all()?;
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(())
 }
 
 fn create_regular(path: &Path) -> Result<File> {
@@ -259,7 +353,7 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
                 copy_directory(&path, &dst, device, depth + 1)?;
             }
             kind if kind.is_file() => {
-                let _ = copy_regular(&path, create_regular(&dst)?)?;
+                copy_regular(&path, &mut create_regular(&dst)?)?;
             }
             _ => anyhow::bail!("Комплект содержит ссылку или особый файл"),
         }
@@ -271,57 +365,21 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
 }
 
 pub(super) fn stage(source: &Path, temporary: &Path, expected: &Snapshot) -> Result<Snapshot> {
-    let cleanup = || {
-        if expected.directory {
-            let _ = remove_tree(temporary);
-        } else {
-            let _ = fs::remove_file(temporary);
-        }
-    };
-    let snapshot = if expected.directory {
+    // A partial copy can already contain writes from a different process.
+    // On failure leave it at the temporary path recorded in the journal.
+    if expected.directory {
         fs::create_dir(temporary)?;
-        if let Err(error) = copy_directory(source, temporary, expected.stamp.dev, 0) {
-            let _ = remove_tree(temporary);
-            return Err(error);
-        }
-        match Snapshot::read(temporary) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                cleanup();
-                return Err(error);
-            }
-        }
+        copy_directory(source, temporary, expected.stamp.dev, 0)?;
     } else {
-        let staged = create_regular(temporary)?;
-        let identity = staged.metadata()?;
-        let hash = match copy_regular(source, staged) {
-            Ok(hash) => hash,
-            Err(error) => {
-                if fs::symlink_metadata(temporary)
-                    .is_ok_and(|meta| meta.dev() == identity.dev() && meta.ino() == identity.ino())
-                {
-                    let _ = fs::remove_file(temporary);
-                }
-                return Err(error);
-            }
-        };
-        let meta = match fs::symlink_metadata(temporary) {
-            Ok(meta) => meta,
-            Err(error) => {
-                cleanup();
-                return Err(error.into());
-            }
-        };
-        Snapshot {
-            stamp: Stamp::of(&meta),
-            hash,
-            directory: false,
-        }
-    };
-    if !expected.same_payload(&snapshot) {
-        cleanup();
-        anyhow::bail!("Содержимое копии отличается от исходника");
+        copy_regular(source, &mut create_regular(temporary)?)?;
     }
+    // Read the bytes that actually reached the copy, including regular files.
+    let snapshot = Snapshot::read(temporary)?;
+    ensure!(
+        expected.same_payload(&snapshot),
+        "{}",
+        crate::i18n::text(crate::i18n::configured_language(), "err.copy_changed")
+    );
     sync_dir(
         temporary
             .parent()

@@ -83,41 +83,75 @@ pub(super) fn open_readonly(state_directory: &Path) -> Option<Connection> {
     Some(db)
 }
 
+// Keep the title and URLs tied to the same download. A path or mtime can
+// survive replacement, and an inode can be reused after unlinking.
+pub(super) fn details_for_file(
+    db: &Connection,
+    path: &Path,
+    stamp: &Stamp,
+    mut read_hash: impl FnMut() -> Option<String>,
+) -> Option<(String, String, String)> {
+    let mut statement = db
+        .prepare_cached(
+            "SELECT o.page, o.url, coalesce(t.title, ''), o.hash,
+                o.device=?1 AND o.inode=?2 AND o.ctime=?7 AND o.cns=?8 AS exact
+         FROM download_origins o LEFT JOIN download_titles t ON t.origin=o.rowid
+         WHERE o.rowid IN (
+             SELECT rowid FROM download_origins WHERE device=?1 AND inode=?2
+             UNION SELECT origin FROM download_locations WHERE path=?3
+         ) AND o.size=?4 AND o.mtime=?5 AND o.ns=?6
+         ORDER BY exact DESC, o.rowid DESC",
+        )
+        .ok()?;
+    let mut rows = statement
+        .query(params![
+            stamp.dev.to_string(),
+            stamp.ino.to_string(),
+            bytes(path),
+            stamp.size,
+            stamp.mtime,
+            stamp.mtime_ns,
+            stamp.ctime,
+            stamp.ctime_ns,
+        ])
+        .ok()?;
+    let mut result = None;
+    let mut hash = None;
+    while let Some(row) = rows.next().ok()? {
+        if !row.get::<_, bool>(4).ok()? {
+            if hash.is_none() {
+                if result.is_some() {
+                    break;
+                }
+                hash = Some(read_hash()?);
+            }
+            if row.get::<_, String>(3).ok()? != *hash.as_ref()? {
+                continue;
+            }
+        }
+        let details = (
+            web_url(&row.get::<_, String>(0).ok()?),
+            web_url(&row.get::<_, String>(1).ok()?),
+            row.get::<_, String>(2).ok()?,
+        );
+        if result.as_ref().is_some_and(|previous| previous != &details) {
+            return None;
+        }
+        result = Some(details);
+    }
+    result
+}
+
 pub(super) fn origin_for_file(
     db: &Connection,
     path: &Path,
     stamp: &Stamp,
 ) -> Option<(String, String)> {
-    if let Ok(found) = matching_current_stamp(db, stamp) {
-        if let Some(link) = found.into_iter().next() {
-            return Some((web_url(&link.page), web_url(&link.file)));
-        }
-    }
-    if let Ok((page, file)) = db.query_row(
-        "SELECT page,url FROM download_origins
-         WHERE device=?1 AND inode=?2 AND size=?3 AND mtime=?4 AND ns=?5
-         ORDER BY rowid DESC LIMIT 1",
-        params![
-            stamp.dev.to_string(),
-            stamp.ino.to_string(),
-            stamp.size,
-            stamp.mtime,
-            stamp.mtime_ns
-        ],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    ) {
-        return Some((web_url(&page), web_url(&file)));
-    }
-    db.query_row(
-        "SELECT o.page,o.url FROM download_locations l
-         JOIN download_origins o ON o.rowid=l.origin
-         WHERE l.path=?1 AND o.size=?2 AND o.mtime=?3 AND o.ns=?4
-         ORDER BY o.rowid DESC LIMIT 1",
-        params![bytes(path), stamp.size, stamp.mtime, stamp.mtime_ns],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )
-    .ok()
-    .map(|(page, file)| (web_url(&page), web_url(&file)))
+    let (page, file, _) = details_for_file(db, path, stamp, || {
+        let actual = Snapshot::read(path).ok()?;
+        (actual.stamp == *stamp && !actual.directory).then_some(actual.hash)
+    })?;
+    Some((page, file))
 }
 
 fn links(page: &str, file: &str) -> Links {
@@ -168,36 +202,10 @@ pub(super) fn database() -> Result<Connection> {
     database_in(&directory)
 }
 
-pub(super) fn title_for_file(db: &Connection, path: &Path, stamp: &Stamp) -> Option<String> {
-    if let Ok(title) = db.query_row(
-        "SELECT t.title FROM download_origins o
-         JOIN download_titles t ON t.origin=o.rowid
-         WHERE o.device=?1 AND o.inode=?2 AND o.size=?3 AND o.mtime=?4 AND o.ns=?5
-         ORDER BY o.rowid DESC LIMIT 1",
-        params![
-            stamp.dev.to_string(),
-            stamp.ino.to_string(),
-            stamp.size,
-            stamp.mtime,
-            stamp.mtime_ns
-        ],
-        |row| row.get::<_, String>(0),
-    ) {
-        if !title.trim().is_empty() {
-            return Some(title);
-        }
-    }
-    db.query_row(
-        "SELECT t.title FROM download_locations l
-         JOIN download_origins o ON o.rowid=l.origin
-         JOIN download_titles t ON t.origin=o.rowid
-         WHERE l.path=?1 AND o.size=?2 AND o.mtime=?3 AND o.ns=?4
-         ORDER BY o.rowid DESC LIMIT 1",
-        params![bytes(path), stamp.size, stamp.mtime, stamp.mtime_ns],
-        |row| row.get::<_, String>(0),
-    )
-    .ok()
-    .filter(|title| !title.trim().is_empty())
+pub(super) fn title_for_file(db: &Connection, path: &Path, snapshot: &Snapshot) -> Option<String> {
+    let (_, _, title) =
+        details_for_file(db, path, &snapshot.stamp, || Some(snapshot.hash.clone()))?;
+    (!title.trim().is_empty()).then_some(title)
 }
 
 fn clean_stored_title(raw: &str) -> String {
@@ -571,110 +579,132 @@ pub(super) fn recorded_count(state_directory: &Path) -> usize {
     .map_or(0, |count| count.max(0) as usize)
 }
 
+fn history_allows_rename(
+    history: &Path,
+    path: &Path,
+    source: &super::Source,
+    stamp: &Stamp,
+) -> Result<bool> {
+    // The browser may report a completed download after a defer or undo. Renaming
+    // it here would detach the file from its path-based queue protections.
+    let mut db = Connection::open_with_flags(history, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    let tx = db.transaction()?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || Stamp::of(&metadata) != *stamp {
+        return Ok(false);
+    }
+    let volume = super::volume_id(&source.path)?;
+    let tracks_sources: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_folders')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tracks_sources && !super::source_matches(&tx, &source.path, &volume)? {
+        return Ok(false);
+    }
+    let identity = super::mark_identity(&volume, &metadata);
+    for table in ["deferred", "manual_only"] {
+        let mut query = tx.prepare(&format!("SELECT * FROM {table} WHERE path=?1"))?;
+        let mut rows = query.query([bytes(path)])?;
+        if let Some(row) = rows.next()? {
+            // Before migration these tables have only a path. NULL also protects
+            // files pending recovery until the next scan can bind their identity.
+            if row.as_ref().column_index("identity").is_err()
+                || row
+                    .get::<_, Option<String>>("identity")?
+                    .is_none_or(|saved| saved == identity)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    if source.only_new {
+        let mut query = tx.prepare("SELECT * FROM existing_files WHERE root=?1 AND path=?2")?;
+        let mut rows = query.query(params![bytes(&source.path), bytes(path)])?;
+        if let Some(row) = rows.next()? {
+            let birth = if row.as_ref().column_index("created_ns").is_ok() {
+                row.get("created_ns")?
+            } else {
+                None
+            };
+            if super::existing_file_matches(
+                &row.get::<_, String>("identity")?,
+                birth,
+                &volume,
+                &metadata,
+            ) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn can_instant_rename_with_settings(
     path: &Path,
     origin_host: Option<&str>,
-    settings: Option<&serde_json::Value>,
+    stamp: &Stamp,
+    settings: &super::Config,
+    history: &Path,
 ) -> bool {
-    let Some(value) = settings else {
-        return false;
-    };
-    if value
-        .get("setup_complete")
-        .and_then(serde_json::Value::as_bool)
-        == Some(false)
+    if !settings.setup_complete
+        || !settings.rename_numeric_from_page
+        || settings.mode != "automatic"
+        || settings.validate().is_err()
+        || settings.excluded(path, origin_host)
+        || super::has_aria2_marker(path)
     {
         return false;
-    }
-    let rename_enabled = value
-        .get("rename_numeric_from_page")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    if !rename_enabled {
-        return false;
-    }
-    if value.get("mode").and_then(serde_json::Value::as_str) != Some("automatic") {
-        return false;
-    }
-    if let Some(exclusions) = value.get("exclusions") {
-        if let Ok(parsed) = serde_json::from_value::<Vec<super::Condition>>(exclusions.clone()) {
-            if parsed
-                .iter()
-                .any(|condition| condition.matches_with_origin(path, origin_host))
-            {
-                return false;
-            }
-        }
     }
     let Some(parent) = path.parent() else {
         return false;
     };
-    let in_auto_root = value
-        .get("root_automatic")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true)
-        && value
-            .get("root")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|root| {
-                let root = Path::new(root);
-                root == parent || root.canonicalize().is_ok_and(|canon| canon == parent)
-            });
-    let in_auto_source = value
-        .get("sources")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|sources| {
-            sources.iter().any(|entry| {
-                entry
-                    .get("automatic")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                    && entry
-                        .get("path")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|source| {
-                            let source = Path::new(source);
-                            source == parent
-                                || source.canonicalize().is_ok_and(|canon| canon == parent)
-                        })
-            })
-        });
-    if !in_auto_root && !in_auto_source {
-        return false;
-    }
-    if super::media::video(path) {
-        if let Ok(entries) = fs::read_dir(parent) {
-            let siblings = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .collect::<Vec<_>>();
-            let catalog = super::media::subtitles(&siblings);
-            if catalog.files.contains_key(path) || catalog.ambiguous.contains(path) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn can_instant_rename(path: &Path, origin_host: Option<&str>) -> bool {
-    let Some(settings_path) =
-        dirs::config_dir().map(|dir| dir.join("downloads-triage/settings.json"))
+    let Some(source) = settings
+        .watched_folders()
+        .find(|source| source.automatic && source.path == parent)
     else {
         return false;
     };
-    let Ok(bytes) = fs::read(settings_path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    can_instant_rename_with_settings(path, origin_host, Some(&value))
+    if super::media::video(path) {
+        let Ok(entries) = fs::read_dir(parent) else {
+            return false;
+        };
+        let Ok(siblings) = entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+        else {
+            return false;
+        };
+        let catalog = super::media::subtitles(&siblings);
+        if catalog.files.contains_key(path) || catalog.ambiguous.contains(path) {
+            return false;
+        }
+    }
+    history_allows_rename(history, path, &source, stamp).unwrap_or(false)
 }
 
-fn maybe_rename_in_place(path: &Path, title: &str) -> Option<PathBuf> {
+fn can_instant_rename(path: &Path, origin_host: Option<&str>, stamp: &Stamp) -> bool {
+    let (Some(config), Some(data)) = (dirs::config_dir(), dirs::data_local_dir()) else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(config.join("downloads-triage/settings.json")) else {
+        return false;
+    };
+    let Ok(settings) = serde_json::from_slice(&bytes) else {
+        return false;
+    };
+    can_instant_rename_with_settings(
+        path,
+        origin_host,
+        stamp,
+        &settings,
+        &data.join("downloads-triage/history.sqlite3"),
+    )
+}
+
+fn maybe_rename_in_place(path: &Path, renamed: OsString) -> Option<PathBuf> {
     let parent = path.parent()?;
-    let renamed = numeric_renamed_filename(path, title, &[])?;
     let base = PathBuf::from(&renamed);
     for number in 1..=1000usize {
         let candidate_name = if number == 1 {
@@ -767,8 +797,10 @@ pub(crate) fn record(
     transaction.commit()?;
 
     let origin_host = url_host(&links.page).or_else(|| url_host(&links.file));
-    if !clean_title.is_empty() && can_instant_rename(&path, origin_host.as_deref()) {
-        if let Some(renamed_path) = maybe_rename_in_place(&path, &clean_title) {
+    if let Some(name) = numeric_renamed_filename(&path, &clean_title, &[])
+        .filter(|_| can_instant_rename(&path, origin_host.as_deref(), &snapshot.stamp))
+    {
+        if let Some(renamed_path) = maybe_rename_in_place(&path, name) {
             if let Ok(new_meta) = fs::symlink_metadata(&renamed_path) {
                 let new_stamp = Stamp::of(&new_meta);
                 if new_stamp.ino == snapshot.stamp.ino && new_stamp.size == snapshot.stamp.size {
@@ -849,21 +881,88 @@ fn saved_with_ids(db: &Connection, snapshot: &Snapshot, exact: bool) -> Result<V
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+// Keep the row id used by the extension, titles and hidden entries. A move
+// should not create another download for every copy/undo.
+fn relocate(db: &Connection, id: i64, target: &Snapshot, path: &Path) -> Result<()> {
+    let stamp = &target.stamp;
+    let updated = db.execute(
+        "UPDATE OR IGNORE download_origins SET device=?2,inode=?3,size=?4,mtime=?5,ns=?6,
+          ctime=?7,cns=?8 WHERE rowid=?1 AND hash=?9",
+        params![
+            id,
+            stamp.dev.to_string(),
+            stamp.ino.to_string(),
+            stamp.size,
+            stamp.mtime,
+            stamp.mtime_ns,
+            stamp.ctime,
+            stamp.ctime_ns,
+            target.hash
+        ],
+    )?;
+    if updated != 0 {
+        db.execute(
+            "INSERT OR REPLACE INTO download_locations(origin,path) VALUES(?1,?2)",
+            params![id, bytes(path)],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn verified_member(path: &Path, size: u64, hash: &str) -> Option<Snapshot> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() != size || path.canonicalize().ok()? != path {
+        return None;
+    }
+    let snapshot = Snapshot::read(path).ok()?;
+    (!snapshot.directory && snapshot.hash == hash).then_some(snapshot)
+}
+
 pub(super) fn carry_in(
     state_directory: &Path,
+    source_path: &Path,
     source: &Snapshot,
+    target_path: &Path,
     target: &Snapshot,
-    target_path: Option<&Path>,
 ) -> Result<()> {
-    if !source.directory
-        && crate::browser_bridge::path_exists(&state_directory.join("download-origins.sqlite3"))?
+    if !crate::browser_bridge::path_exists(&state_directory.join("download-origins.sqlite3"))? {
+        return Ok(());
+    }
+    let mut db = database_in(state_directory)?;
+    if !source.directory {
+        let tx = db.transaction()?;
+        for (id, _) in saved_with_ids(&tx, source, true)? {
+            relocate(&tx, id, target, target_path)?;
+        }
+        tx.commit()?;
+        return Ok(());
+    }
+    // A BLOB range uses the path index, including non-UTF-8 names. Restrict
+    // it to descendants ("/Game/" through, but excluding, "/Game0").
+    let mut lower = bytes(source_path).to_vec();
+    let mut upper = lower.clone();
+    lower.push(b'/');
+    upper.push(b'/' + 1);
+    let mut moved = Vec::new();
     {
-        let db = database_in(state_directory)?;
-        for (source_id, links) in saved_with_ids(&db, source, true)? {
-            let target_id = save(&db, target, &links)?;
-            carry_metadata(&db, source_id, target_id, target_path);
+        let mut query = db.prepare(
+            "SELECT l.origin,l.path,o.size,o.hash FROM download_locations l
+             JOIN download_origins o ON o.rowid=l.origin WHERE l.path>=?1 AND l.path<?2",
+        )?;
+        let mut rows = query.query(params![lower, upper])?;
+        while let Some(row) = rows.next()? {
+            let path = super::from_bytes(row.get(1)?);
+            let member = target_path.join(path.strip_prefix(source_path)?);
+            if let Some(actual) = verified_member(&member, row.get(2)?, &row.get::<_, String>(3)?) {
+                moved.push((row.get::<_, i64>(0)?, member, actual));
+            }
         }
     }
+    let tx = db.transaction()?;
+    for (id, path, actual) in moved {
+        relocate(&tx, id, &actual, &path)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1029,7 +1128,62 @@ fn write_flatpak_menu(target: &Path, app_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{self, Config};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn dolphin_links_survive_cross_device_moves_and_undo_for_files_and_bundles() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = crate::core::tests::other_device();
+        let engine =
+            crate::core::Engine::open(&temp.path().join("cfg"), &temp.path().join("state"))
+                .unwrap();
+        let attributes = [
+            ("user.xdg.origin.url", "https://example.test/download"),
+            ("user.xdg.referrer.url", "https://example.test/page"),
+        ];
+        for (id, name) in [(1, "picture.png"), (2, "Game")] {
+            let from = temp.path().join(name);
+            let to = other.path().join(name);
+            let inside = |path: &Path| {
+                if id == 2 {
+                    path.join("data.bin")
+                } else {
+                    path.to_owned()
+                }
+            };
+            if id == 2 {
+                fs::create_dir(&from).unwrap();
+            }
+            fs::write(inside(&from), b"payload").unwrap();
+            for (key, value) in attributes {
+                write_xattr(&inside(&from), key, value);
+                assert_eq!(read_xattr(&inside(&from), key).as_deref(), Some(value));
+            }
+            let initial = Snapshot::read(&from).unwrap();
+            let moved = engine
+                .transfer(
+                    id,
+                    "move",
+                    &from,
+                    &to,
+                    &initial,
+                    std::os::unix::fs::MetadataExt::dev(&fs::metadata(other.path()).unwrap()),
+                )
+                .unwrap();
+            moved.verify(&to).unwrap();
+            for (key, value) in attributes {
+                assert_eq!(read_xattr(&inside(&to), key).as_deref(), Some(value));
+            }
+            let restored = engine
+                .transfer(id, "undo", &to, &from, &moved, initial.stamp.dev)
+                .unwrap();
+            restored.verify(&from).unwrap();
+            for (key, value) in attributes {
+                assert_eq!(read_xattr(&inside(&from), key).as_deref(), Some(value));
+            }
+        }
+    }
 
     #[test]
     fn moves_match_by_identity_or_content_without_guessing_ambiguous_sources() {
@@ -1133,10 +1287,14 @@ mod tests {
         let second = dir.path().join("_1070765500.mp4");
         fs::write(&first, b"ep1").unwrap();
         fs::write(&second, b"ep1-dup").unwrap();
-        let renamed_first = maybe_rename_in_place(&first, "Аниме — 1 серия").unwrap();
+        let rename = |path: &Path| {
+            let name = numeric_renamed_filename(path, "Аниме — 1 серия", &[]).unwrap();
+            maybe_rename_in_place(path, name).unwrap()
+        };
+        let renamed_first = rename(&first);
         assert_eq!(renamed_first, dir.path().join("Аниме — 1 серия.mp4"));
         assert!(!first.exists() && renamed_first.is_file());
-        let renamed_second = maybe_rename_in_place(&second, "Аниме — 1 серия").unwrap();
+        let renamed_second = rename(&second);
         assert_eq!(renamed_second, dir.path().join("Аниме — 1 серия (2).mp4"));
         assert!(!second.exists() && renamed_second.is_file());
 
@@ -1243,44 +1401,127 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("_133337474.mp4");
         fs::write(&file, b"video").unwrap();
-        let incomplete = serde_json::json!({
-            "mode": "automatic",
-            "setup_complete": false,
-            "root": dir.path(),
-            "root_automatic": true,
-            "rename_numeric_from_page": true,
-            "exclusions": [],
+        let stamp = Stamp::of(&fs::metadata(&file).unwrap());
+        let history = dir.path().join("history.sqlite3");
+        let db = Connection::open(&history).unwrap();
+        db.execute_batch(
+            "CREATE TABLE manual_only(path BLOB PRIMARY KEY);
+             CREATE TABLE deferred(path BLOB PRIMARY KEY);",
+        )
+        .unwrap();
+        let allowed = |config: &Config| {
+            can_instant_rename_with_settings(&file, Some("v14.vost.pw"), &stamp, config, &history)
+        };
+        let mut config = Config::initial();
+        config.root = dir.path().into();
+        config.mode = "automatic".into();
+        assert!(!allowed(&config));
+        config.setup_complete = true;
+        config.exclusions.push(core::Condition {
+            extensions: vec!["mp4".into()],
+            domain: "vost.pw".into(),
+            ..Default::default()
         });
-        assert!(!can_instant_rename_with_settings(
-            &file,
-            Some("v14.vost.pw"),
-            Some(&incomplete)
-        ));
-        let excluded = serde_json::json!({
-            "mode": "automatic",
-            "setup_complete": true,
-            "root": dir.path(),
-            "root_automatic": true,
-            "rename_numeric_from_page": true,
-            "exclusions": [{"extensions": ["mp4"], "pattern": "", "domain": "vost.pw"}],
+        assert!(!allowed(&config));
+        config.exclusions.pop();
+        assert!(allowed(&config));
+        for table in ["deferred", "manual_only"] {
+            db.execute(
+                &format!("INSERT INTO {table}(path) VALUES(?1)"),
+                [bytes(&file)],
+            )
+            .unwrap();
+            assert!(!allowed(&config));
+            db.execute(&format!("DELETE FROM {table}"), []).unwrap();
+            assert!(allowed(&config));
+        }
+        fs::write(dir.path().join("_133337474.mp4.aria2"), b"paused").unwrap();
+        assert!(!allowed(&config));
+    }
+
+    #[test]
+    fn instant_rename_honors_queue_marks_for_the_current_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Downloads");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("123456.png");
+        fs::write(&file, b"original").unwrap();
+        let state = dir.path().join("state");
+        let history = state.join("history.sqlite3");
+        let mut config = Config::initial();
+        config.root = dir.path().join("Other");
+        config.sources.push(core::Source {
+            path: root.clone(),
+            automatic: true,
+            only_new: true,
         });
-        assert!(!can_instant_rename_with_settings(
-            &file,
-            Some("v14.vost.pw"),
-            Some(&excluded)
-        ));
-        let allowed = serde_json::json!({
-            "mode": "automatic",
-            "setup_complete": true,
-            "root": dir.path(),
-            "root_automatic": true,
-            "rename_numeric_from_page": true,
-            "exclusions": [],
-        });
-        assert!(can_instant_rename_with_settings(
-            &file,
-            Some("v14.vost.pw"),
-            Some(&allowed)
-        ));
+        config.mode = "automatic".into();
+        config.setup_complete = true;
+        let allowed = |config: &Config| {
+            let stamp = Stamp::of(&fs::metadata(&file).unwrap());
+            can_instant_rename_with_settings(&file, None, &stamp, config, &history)
+        };
+        assert!(!allowed(&config));
+        assert!(!history.exists());
+        fs::create_dir(&state).unwrap();
+        drop(Connection::open(&history).unwrap());
+        assert!(!allowed(&config));
+        let engine = core::Engine::open(&dir.path().join("config"), &state).unwrap();
+        let db = &engine.db;
+        assert!(allowed(&config));
+        let volume = core::volume_id(&root).unwrap();
+        for table in ["deferred", "manual_only"] {
+            let identity = core::mark_identity(&volume, &fs::metadata(&file).unwrap());
+            db.execute(
+                &format!("INSERT INTO {table}(path) VALUES(?1)"),
+                [bytes(&file)],
+            )
+            .unwrap();
+            assert!(!allowed(&config));
+            db.execute(&format!("UPDATE {table} SET identity=?1"), [&identity])
+                .unwrap();
+            fs::write(&file, b"ordinary edit").unwrap();
+            assert!(!allowed(&config));
+            let replacement = root.join("new.part");
+            fs::write(&replacement, b"replacement").unwrap();
+            fs::rename(&replacement, &file).unwrap();
+            assert!(allowed(&config));
+        }
+        let metadata = fs::metadata(&file).unwrap();
+        let stamp = Stamp::of(&metadata);
+        let id = core::file_identity(&volume, &metadata);
+        db.execute(
+            "INSERT INTO existing_files(root,path,identity) VALUES(?1,?2,?3)",
+            params![bytes(&root), bytes(&file), id],
+        )
+        .unwrap();
+        assert!(!allowed(&config));
+        db.execute(
+            "UPDATE existing_files SET identity=?1",
+            [format!("{}:{}", stamp.dev, stamp.ino)],
+        )
+        .unwrap();
+        assert!(!allowed(&config));
+        if let Some(birth) = core::created_ns(&metadata) {
+            db.execute("UPDATE existing_files SET created_ns=?1", [birth - 1])
+                .unwrap();
+            assert!(allowed(&config));
+        }
+        db.execute("ALTER TABLE existing_files DROP COLUMN created_ns", [])
+            .unwrap();
+        assert!(!allowed(&config));
+        config.sources[0].only_new = false;
+        assert!(allowed(&config));
+        engine.source_entries(&root).unwrap();
+        let offline = dir.path().join("offline");
+        fs::rename(&root, &offline).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(&file, b"on a different disk").unwrap();
+        assert!(!allowed(&config));
+        fs::rename(&root, dir.path().join("other-disk")).unwrap();
+        fs::rename(&offline, &root).unwrap();
+        assert!(allowed(&config));
+        config.sources[0].automatic = false;
+        assert!(!allowed(&config));
     }
 }

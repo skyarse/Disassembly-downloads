@@ -285,8 +285,7 @@ function createRow(file, showSourceButton) {
         showMessage();
         try {
             await request({ action: "forget_download", id: file.id });
-            state.hiddenCount += 1;
-            removeFileById(file.id);
+            await load(state.page);
         } catch (error) {
             describeError(error, false);
             forgetBtn.disabled = false;
@@ -384,7 +383,8 @@ async function checkSitePermission(page) {
 function applyResult(page, result) {
     state.connected = true;
     state.page = page;
-    state.pageFiles = (result.files || []).filter(file => file.available !== false);
+    state.pageFiles = (result.files || []).filter(file => file.available !== false)
+        .map(file => file.page ? file : { ...file, page });
     state.recentFiles = (result.recent || []).filter(file => file.available !== false);
     state.hiddenCount = Number.isInteger(result.hidden_count) && result.hidden_count > 0
         ? result.hidden_count
@@ -406,15 +406,20 @@ async function syncBackgroundStatus() {
     } catch {}
 }
 
-async function load(page) {
+async function getDownloads(page) {
     const query = { action: "list_downloads", page };
     let result = await request(query);
     const hasLegacy = Boolean(page && result.legacy_urls?.length);
-    if (!hasLegacy) {
-        applyResult(page, result);
-    } else {
+    if (hasLegacy) {
         const wanted = new Set(result.legacy_urls);
-        const downloads = await api.downloads.search({ state: "complete" });
+        let cursor = result.legacy_before;
+        while (Number.isSafeInteger(cursor) && cursor > 0) {
+            const older = await request({ ...query, legacy_before: cursor });
+            for (const url of older.legacy_urls || []) wanted.add(url);
+            if (!(older.legacy_before < cursor)) break;
+            cursor = older.legacy_before;
+        }
+        const downloads = await api.downloads.search({ state: "complete", limit: 0 });
         const candidates = [];
         for (const item of downloads) {
             if (item.incognito || !item.filename?.startsWith("/")) continue;
@@ -440,7 +445,21 @@ async function load(page) {
             length += size;
         }
         if (batch.length) result = await request({ ...query, candidates: batch });
+    }
+    return result;
+}
+
+let loadSequence = 0;
+async function load(page) {
+    // A cached row can be hidden while the initial list is still loading.
+    const sequence = ++loadSequence;
+    try {
+        const result = await getDownloads(page);
+        if (sequence !== loadSequence) return;
         applyResult(page, result);
+    } catch (error) {
+        if (sequence !== loadSequence) return;
+        throw error;
     }
     await Promise.allSettled([
         syncBackgroundStatus(),
@@ -461,6 +480,7 @@ async function start() {
     if (openAppButton) {
         openAppButton.addEventListener("click", async () => {
             openAppButton.disabled = true;
+            showMessage();
             try {
                 await request({ action: "open_app" });
             } catch (error) {

@@ -11,7 +11,6 @@ const lastErrorKey = "last_error";
 const maxStoredTabs = 100;
 const maxSessionEntries = 100;
 const trackingParams = new Set(["fbclid", "gclid", "yclid", "mc_cid", "mc_eid"]);
-const videoExtensions = new Set(["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv", "wmv"]);
 const multiPartSuffixes = new Set([
     "co.uk", "org.uk", "ac.uk", "gov.uk",
     "com.au", "net.au", "org.au",
@@ -105,13 +104,6 @@ function isEmbeddedReferrer(url) {
         /(?:^|\/)(?:frame\d*|iframe\d*|embed|player|widget)(?:[./_-]|$)/.test(path)
         || url.searchParams.has("play")
     );
-}
-
-function isVideoFilename(filename) {
-    const base = String(filename || "").split("/").pop() || "";
-    const dot = base.lastIndexOf(".");
-    if (dot <= 0) return false;
-    return videoExtensions.has(base.slice(dot + 1).toLowerCase());
 }
 
 function cleanTabTitle(raw) {
@@ -452,27 +444,28 @@ function sanitizeIdMap(raw) {
     return out;
 }
 
+const qualityPrefix = "[_-]*(?:(?:(?:240|360|480|540|720|1080|1440|2160)p?|sd|hd|fhd|uhd)[_-]+)*";
+const videoExtension = /\.(?:mp4|mkv|webm|avi|mov|m4v|ts|mpg|flv|wmv|m3u8)$/i;
+const downloadStem = new RegExp(`^${qualityPrefix}(\\d{5,})(?:\\s*\\(\\d+\\))?$`, "i");
+
+function videoIdFromName(name) {
+    return name.trim().replace(videoExtension, "").match(downloadStem)?.[1] || "";
+}
+
+function videoIdFromUrl(url) {
+    if (typeof url !== "string" || /^blob:/i.test(url)) return "";
+    return videoIdFromName(url.split(/[?#]/, 1)[0].split("/").pop());
+}
+
 function extractDownloadVideoId(item) {
+    const name = String(item?.filename || "").split("/").pop().trim();
+    // A poster can share a numeric ID or a player referrer with a video.
+    if (name.includes(".") && !videoExtension.test(name)) return "";
     if (typeof item?.referrer === "string") {
         const match = item.referrer.match(/[?&]play=(\d{5,})(?:[&#]|$)/);
         if (match) return match[1];
     }
-    if (typeof item?.filename === "string") {
-        const base = item.filename.split("/").pop() || "";
-        const match = base.match(
-            /^[_-]?(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?(\d{5,})(?:\s*\(\d+\))?(?:\.[^.]+)?$/i
-        );
-        if (match) return match[1];
-    }
-    for (const candidate of [item?.url, item?.finalUrl]) {
-        if (typeof candidate === "string") {
-            const match = candidate.match(
-                /\/[_-]?(?:(?:240|360|480|540|720|1080|1440|2160)p?[_-]|(?:sd|hd|fhd|uhd)[_-])?(\d{5,})(?:\.[a-z0-9]+)?(?:[?#]|$)/i
-            );
-            if (match) return match[1];
-        }
-    }
-    return "";
+    return videoIdFromName(name) || videoIdFromUrl(item?.url) || videoIdFromUrl(item?.finalUrl);
 }
 
 function hasSpecificPageReferrer(item) {
@@ -593,7 +586,7 @@ async function resolveTitle(page, item, tabs) {
     if (!page) return "";
     const meta = await readPageMeta(page);
     const videoId = extractDownloadVideoId(item);
-    const isVideo = isVideoFilename(item?.filename);
+    const isVideo = videoExtension.test(item?.filename);
     const mappedPlayId = (videoId && meta?.idToPlay?.[videoId]) || "";
     const matchedEpisode =
         (videoId && meta?.episodesById?.[videoId])
