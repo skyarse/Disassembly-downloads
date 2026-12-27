@@ -184,7 +184,8 @@ fn database_in(directory: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA synchronous=FULL;")?;
     let schema_ready = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='download_hidden')",
+            "SELECT count(*)=2 FROM sqlite_master WHERE type='table'
+             AND name IN ('download_hidden','download_checks')",
             [],
             |row| row.get::<_, bool>(0),
         )
@@ -444,6 +445,8 @@ pub(super) fn create_tables(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS download_locations_path ON download_locations(path);
         CREATE TABLE IF NOT EXISTS download_titles (
             origin INTEGER PRIMARY KEY, title TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS download_checks (
+            origin INTEGER PRIMARY KEY, stamp TEXT NOT NULL, hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS download_hidden (
             origin INTEGER PRIMARY KEY);",
     )
@@ -1130,6 +1133,23 @@ mod tests {
     use super::*;
     use crate::core::{self, Config};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn existing_history_gains_verification_cache_without_resetting_hidden_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = database_in(temp.path()).unwrap();
+        db.execute_batch("DROP TABLE download_checks; INSERT INTO download_hidden VALUES(42);")
+            .unwrap();
+        drop(db);
+        let reopened = database_in(temp.path()).unwrap();
+        let count = |sql| {
+            reopened
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count("SELECT count(*) FROM download_checks"), 0);
+        assert_eq!(count("SELECT origin FROM download_hidden"), 42);
+    }
 
     #[test]
     fn dolphin_links_survive_cross_device_moves_and_undo_for_files_and_bundles() {

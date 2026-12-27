@@ -43,6 +43,8 @@ pub(crate) struct PageDownloads {
     files: Vec<Entry>,
     recent: Vec<Entry>,
     hidden_count: usize,
+    #[serde(skip_serializing_if = "super::is_false")]
+    pending: bool,
     legacy_urls: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_before: Option<i64>,
@@ -57,19 +59,64 @@ struct Located {
     available: bool,
 }
 
-fn same_file(path: &Path, expected: &Snapshot) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    let current = Stamp::of(&metadata);
-    let saved = &expected.stamp;
-    metadata.is_file()
-        && current.ino == saved.ino
-        && current.size == saved.size
-        && current.mtime == saved.mtime
-        && current.mtime_ns == saved.mtime_ns
-        && (current == *saved
-            || Snapshot::read(path).is_ok_and(|actual| expected.same_payload(&actual)))
+struct FileChecks<'a> {
+    db: &'a Connection,
+    preview: bool,
+    deferred: usize,
+}
+
+impl<'a> FileChecks<'a> {
+    fn new(db: &'a Connection, preview: bool) -> Self {
+        Self {
+            db,
+            preview,
+            deferred: 0,
+        }
+    }
+
+    fn same_file(&mut self, id: i64, path: &Path, expected: &Snapshot) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let current = Stamp::of(&metadata);
+        let saved = &expected.stamp;
+        metadata.is_file()
+            && current.ino == saved.ino
+            && current.size == saved.size
+            && current.mtime == saved.mtime
+            && current.mtime_ns == saved.mtime_ns
+            && (current == *saved || self.verify(id, path, &current, expected))
+    }
+
+    // Keep the original download intact. Reuse a content check only while all
+    // metadata (including the device, inode and ctime) still matches.
+    fn verify(&mut self, id: i64, path: &Path, current: &Stamp, expected: &Snapshot) -> bool {
+        let Ok(stamp) = serde_json::to_string(current) else {
+            return false;
+        };
+        if let Ok(hash) = self.db.query_row(
+            "SELECT hash FROM download_checks WHERE origin=?1 AND stamp=?2",
+            params![id, stamp],
+            |row| row.get::<_, String>(0),
+        ) {
+            return hash == expected.hash;
+        }
+        if self.preview {
+            self.deferred += 1;
+            return false;
+        }
+        let Ok(actual) = Snapshot::read(path) else {
+            return false;
+        };
+        if actual.directory || actual.stamp != *current {
+            return false;
+        }
+        let _ = self.db.execute(
+            "INSERT OR REPLACE INTO download_checks(origin,stamp,hash) VALUES(?1,?2,?3)",
+            params![id, stamp, actual.hash],
+        );
+        expected.same_payload(&actual)
+    }
 }
 
 fn history() -> Result<Option<Connection>> {
@@ -278,7 +325,13 @@ fn folder_moves(history: &Connection) -> Result<FolderMoves> {
     Ok(moves)
 }
 
-fn moved_member(moves: &FolderMoves, path: &Path, snapshot: &Snapshot) -> Option<PathBuf> {
+fn moved_member(
+    moves: &FolderMoves,
+    path: &Path,
+    snapshot: &Snapshot,
+    id: i64,
+    checks: &mut FileChecks<'_>,
+) -> Option<PathBuf> {
     let mut found = None;
     for ancestor in path.ancestors().skip(1) {
         let Some(targets) = moves.get(ancestor) else {
@@ -290,8 +343,13 @@ fn moved_member(moves: &FolderMoves, path: &Path, snapshot: &Snapshot) -> Option
                 continue;
             }
             let candidate = root.join(path.strip_prefix(ancestor).ok()?);
-            if download_origin::verified_member(&candidate, snapshot.stamp.size, &snapshot.hash)
-                .is_some()
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.is_file()
+                && meta.len() == snapshot.stamp.size
+                && candidate.canonicalize().is_ok_and(|path| path == candidate)
+                && checks.verify(id, &candidate, &Stamp::of(&meta), snapshot)
             {
                 if found.as_ref().is_some_and(|other| other != &candidate) {
                     return None;
@@ -322,13 +380,14 @@ impl<'a> LocationLookup<'a> {
 
     fn legacy_path(
         &mut self,
+        checks: &mut FileChecks<'_>,
         origin: &Origin,
         candidates: &[Candidate],
     ) -> Result<Option<PathBuf>> {
         for item in candidates {
             if item.path.is_absolute() && item.url == origin.url {
                 if let Ok(actual) = item.path.canonicalize() {
-                    if same_file(&actual, &origin.snapshot) {
+                    if checks.same_file(origin.id, &actual, &origin.snapshot) {
                         return Ok(Some(actual));
                     }
                 }
@@ -353,14 +412,15 @@ impl<'a> LocationLookup<'a> {
 
     fn locate(
         &mut self,
-        db: &Connection,
+        checks: &mut FileChecks<'_>,
         mut origin: Origin,
         candidates: &[Candidate],
     ) -> Result<Located> {
+        let deferred = checks.deferred;
         if origin.path.is_none() {
-            origin.path = self.legacy_path(&origin, candidates)?;
-            if let Some(path) = origin.path.as_ref() {
-                db.execute(
+            origin.path = self.legacy_path(checks, &origin, candidates)?;
+            if let Some(path) = origin.path.as_ref().filter(|_| deferred == checks.deferred) {
+                checks.db.execute(
                     "INSERT OR IGNORE INTO download_locations(origin,path) VALUES(?1,?2)",
                     params![origin.id, bytes(path)],
                 )?;
@@ -369,14 +429,14 @@ impl<'a> LocationLookup<'a> {
         let mut snapshot = origin.snapshot;
         let mut available = false;
         if let Some(path) = origin.path.as_mut() {
-            available = same_file(path, &snapshot);
-            if !available {
+            available = checks.same_file(origin.id, path, &snapshot);
+            if !available && checks.deferred == deferred {
                 if let Some(query) = self.transfers.as_mut() {
                     follow_transfers(query, path, &mut snapshot)?;
-                    available = same_file(path, &snapshot);
+                    available = checks.same_file(origin.id, path, &snapshot);
                 }
             }
-            if !available {
+            if !available && checks.deferred == deferred {
                 if let Some(history) = self.history {
                     if self.folders.is_none() {
                         self.folders = Some(folder_moves(history)?);
@@ -384,7 +444,7 @@ impl<'a> LocationLookup<'a> {
                     if let Some(member) = self
                         .folders
                         .as_ref()
-                        .and_then(|moves| moved_member(moves, path, &snapshot))
+                        .and_then(|moves| moved_member(moves, path, &snapshot, origin.id, checks))
                     {
                         *path = member;
                         available = true;
@@ -398,7 +458,7 @@ impl<'a> LocationLookup<'a> {
             url: origin.url,
             hash: snapshot.hash,
             path: origin.path,
-            available,
+            available: available && deferred == checks.deferred,
         })
     }
 }
@@ -410,14 +470,15 @@ fn locate_origins(
     candidates: &[Candidate],
 ) -> Result<Vec<Located>> {
     let mut lookup = LocationLookup::new(history)?;
+    let mut checks = FileChecks::new(db, false);
     origins
         .into_iter()
-        .map(|origin| lookup.locate(db, origin, candidates))
+        .map(|origin| lookup.locate(&mut checks, origin, candidates))
         .collect()
 }
 
 fn locate_list(
-    db: &Connection,
+    checks: &mut FileChecks<'_>,
     history: Option<&Connection>,
     page: &str,
     candidates: &[Candidate],
@@ -435,7 +496,7 @@ fn locate_list(
     let mut unresolved = HashSet::new();
     while seen.len() < limit && (legacy_before.is_none() || unresolved.len() < PAGE_SIZE) {
         let mut batch = origin_batch(
-            db,
+            checks.db,
             page,
             &canonical,
             mirror.as_deref().unwrap_or(""),
@@ -453,7 +514,7 @@ fn locate_list(
             if legacy_before.is_some() && origin.path.is_some() {
                 continue;
             }
-            let item = lookup.locate(db, origin, candidates)?;
+            let item = lookup.locate(checks, origin, candidates)?;
             if item.available {
                 let key = (
                     item.path.clone(),
@@ -481,23 +542,6 @@ fn locate_list(
         }
     }
     Ok(result)
-}
-
-fn locate(
-    db: &Connection,
-    history: Option<&Connection>,
-    page: &str,
-    candidates: &[Candidate],
-) -> Result<Vec<Located>> {
-    locate_list(db, history, page, candidates, PAGE_SIZE, None)
-}
-
-fn recent_available(
-    db: &Connection,
-    history: Option<&Connection>,
-    limit: usize,
-) -> Result<Vec<Located>> {
-    locate_list(db, history, "", &[], limit, None)
 }
 
 fn to_entry(file: Located) -> Entry {
@@ -594,26 +638,28 @@ pub(crate) fn list(
     page: &str,
     candidates: &[Candidate],
     legacy_before: Option<i64>,
+    preview: bool,
 ) -> Result<PageDownloads> {
     require_enabled()?;
     let db = download_origin::database()?;
     let history = history()?;
+    let mut checks = FileChecks::new(&db, preview);
     let clean_page = download_origin::web_url(page);
     let (files, legacy_urls, legacy_before) = if clean_page.is_empty() {
         (Vec::new(), Vec::new(), None)
     } else {
-        let located = if legacy_before.is_some() {
-            locate_list(
-                &db,
-                history.as_ref(),
-                &clean_page,
-                &[],
-                PAGE_SIZE,
-                legacy_before,
-            )?
-        } else {
-            locate(&db, history.as_ref(), &clean_page, candidates)?
-        };
+        let located = locate_list(
+            &mut checks,
+            history.as_ref(),
+            &clean_page,
+            if legacy_before.is_some() {
+                &[]
+            } else {
+                candidates
+            },
+            PAGE_SIZE,
+            legacy_before,
+        )?;
         let (legacy_urls, legacy_before) = legacy_page(&located);
         let files = located
             .into_iter()
@@ -622,7 +668,7 @@ pub(crate) fn list(
             .collect();
         (files, legacy_urls, legacy_before)
     };
-    let recent = recent_available(&db, history.as_ref(), 25)?
+    let recent = locate_list(&mut checks, history.as_ref(), "", &[], 25, None)?
         .into_iter()
         .map(to_entry)
         .collect();
@@ -631,6 +677,7 @@ pub(crate) fn list(
         files,
         recent,
         hidden_count,
+        pending: checks.deferred > 0,
         legacy_urls,
         legacy_before,
     }
@@ -815,6 +862,37 @@ mod tests {
     const PAGE: &str = "https://example.test/releases?version=1#files";
     const OTHER_PAGE: &str = "https://example.test/releases?version=2#files";
 
+    fn locate(
+        db: &Connection,
+        history: Option<&Connection>,
+        page: &str,
+        candidates: &[Candidate],
+    ) -> Result<Vec<Located>> {
+        locate_list(
+            &mut FileChecks::new(db, false),
+            history,
+            page,
+            candidates,
+            PAGE_SIZE,
+            None,
+        )
+    }
+
+    fn recent_available(
+        db: &Connection,
+        history: Option<&Connection>,
+        limit: usize,
+    ) -> Result<Vec<Located>> {
+        locate_list(
+            &mut FileChecks::new(db, false),
+            history,
+            "",
+            &[],
+            limit,
+            None,
+        )
+    }
+
     fn add(db: &Connection, path: &Path, page: &str, url: &str, has_path: bool) -> i64 {
         let snapshot = Snapshot::read(path).unwrap();
         let s = snapshot.stamp;
@@ -843,6 +921,47 @@ mod tests {
             .unwrap();
         }
         id
+    }
+
+    #[test]
+    fn preview_defers_content_reads_and_invalidates_checks_after_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        download_origin::create_tables(&db).unwrap();
+        let first = temp.path().join("first.zip");
+        let second = temp.path().join("second.zip");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+        let ready = add(&db, &first, PAGE, "https://cdn.test/first", true);
+        let pending = add(&db, &second, PAGE, "https://cdn.test/second", true);
+        db.execute(
+            "UPDATE download_origins SET cns=-1 WHERE rowid=?1",
+            [pending],
+        )
+        .unwrap();
+        let preview = || {
+            let mut checks = FileChecks::new(&db, true);
+            let rows = locate_list(&mut checks, None, "", &[], 25, None).unwrap();
+            (
+                rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+                checks.deferred,
+            )
+        };
+        assert_eq!(preview(), (vec![ready], 1));
+        assert_eq!(preview(), (vec![ready], 1));
+        assert_eq!(recent_available(&db, None, 25).unwrap().len(), 2);
+        assert_eq!(preview(), (vec![pending, ready], 0));
+
+        // Even a same-size edit with the old mtime must invalidate the result.
+        let modified = fs::metadata(&second).unwrap().modified().unwrap();
+        fs::write(&second, b"bad").unwrap();
+        fs::File::open(&second)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(preview(), (vec![ready], 1));
+        assert_eq!(recent_available(&db, None, 25).unwrap().len(), 1);
+        assert_eq!(preview(), (vec![ready], 0));
     }
 
     #[test]
@@ -1077,6 +1196,7 @@ mod tests {
             files,
             recent: Vec::new(),
             hidden_count: 0,
+            pending: false,
             legacy_urls: urls,
             legacy_before: before,
         }
@@ -1108,7 +1228,15 @@ mod tests {
         let (urls, cursor) = legacy_page(&locate(&db, None, PAGE, &[]).unwrap());
         assert_eq!(urls.len(), PAGE_SIZE);
         assert!(cursor.is_some());
-        let next = locate_list(&db, None, PAGE, &[], PAGE_SIZE, cursor).unwrap();
+        let next = locate_list(
+            &mut FileChecks::new(&db, false),
+            None,
+            PAGE,
+            &[],
+            PAGE_SIZE,
+            cursor,
+        )
+        .unwrap();
         let (older, cursor) = legacy_page(&next);
         assert_eq!(older, ["https://cdn.test/0"]);
         assert!(cursor.is_none());

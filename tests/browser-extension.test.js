@@ -293,7 +293,7 @@ function element() {
     };
 }
 
-async function openPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US", sessionStore = null) {
+function startPopup(url, sendNativeMessage, downloads = [], globalName = "browser", locale = "en-US", sessionStore = null, timers = { setTimeout, clearTimeout }) {
     const elements = {
         summary: element(),
         "open-app": element(),
@@ -337,8 +337,9 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
         getElementById: id => elements[id],
         createElement: element,
     };
-    await runInNewContext(popup, { URL, TextEncoder, [globalName]: api, document });
+    const ready = runInNewContext(popup, { URL, TextEncoder, [globalName]: api, document, ...timers });
     return {
+        ready,
         ...elements,
         openAppButton: elements["open-app"],
         statusBar: elements["status-bar"],
@@ -354,6 +355,82 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
         document,
     };
 }
+
+async function openPopup(...args) {
+    const ui = startPopup(...args);
+    await ui.ready;
+    return ui;
+}
+
+test("popup recovers from a stalled host on a local XPI tab and ignores late replies", async () => {
+    const timers = new Map();
+    const clock = {
+        setTimeout(callback, delay) {
+            timers.set(callback, delay);
+            return callback;
+        },
+        clearTimeout(callback) { timers.delete(callback); },
+    };
+    let finish;
+    let calls = 0;
+    const ui = startPopup("file:///tmp/SortBox.xpi", async (_, request) => {
+        if (request.action === "open_app") return { ok: false, message: "Launch failed" };
+        assert.equal(request.page, "");
+        if (++calls === 1) return new Promise(resolve => { finish = resolve; });
+        return { ok: true, recent: [{ id: 2, name: "new.zip" }] };
+    }, [], "browser", "ru", null, clock);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...timers.values()], [5000]);
+    [...timers.keys()][0]();
+    assert.match(ui.message.textContent, /долго отвечает/);
+    assert.equal(ui.retryButton.hidden, false);
+    assert.equal(ui.retryButton.disabled, false);
+    assert.equal(ui.openAppButton.hidden, false);
+    await ui.openAppButton.click();
+    assert.equal(ui.message.textContent, "Launch failed");
+    assert.equal(ui.retryButton.hidden, false);
+    await ui.retryButton.click();
+    assert.equal(ui.message.hidden, true);
+    finish({ ok: true, recent: [{ id: 1, name: "stale.zip" }] });
+    await ui.ready;
+    assert.equal(ui.recent.children[0].children[0].children[0].textContent, "new.zip");
+    assert.equal(timers.size, 0);
+});
+
+test("popup shows verified rows before slow checks finish and keeps them on failure", async () => {
+    const first = { id: 1, name: "first.mp4" };
+    for (const ok of [true, false]) {
+        let finish;
+        const ui = startPopup("https://site.test/docs", async (_, request) => {
+            if (request.preview) return { ok: true, pending: true, recent: [first] };
+            return new Promise(resolve => { finish = resolve; });
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(ui.recent.children.length, 1);
+        assert.match(ui.message.textContent, /Checking files/);
+        finish({ ok, message: "Disk unavailable", recent: [first, { id: 2, name: "second.mp4" }] });
+        await ui.ready;
+        assert.equal(ui.recent.children.length, ok ? 2 : 1);
+        assert.equal(ui.retryButton.hidden, ok);
+        assert.equal(ui.message.hidden, ok);
+    }
+});
+
+test("popup falls back to the original list request for desktop 0.3.8", async () => {
+    const requests = [];
+    const ui = await openPopup("about:newtab", async (_, request) => {
+        requests.push({ ...request });
+        if (request.preview) return {
+            ok: false, message: "data did not match any variant of untagged enum Request",
+        };
+        return { ok: true, recent: [{ id: 1, name: "known.zip" }] };
+    });
+    assert.equal(ui.recent.children.length, 1);
+    assert.deepEqual(requests, [
+        { action: "list_downloads", page: "", preview: true },
+        { action: "list_downloads", page: "" },
+    ]);
+});
 
 test("popup shows live page and recent moved downloads in Firefox and Chromium (en and ru)", async () => {
     const tabUrl = "https://site.test/version?build=2&utm_source=news#stable";
@@ -432,11 +509,11 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         assert.equal(ui.files.children.length, 0);
         assert.equal(ui.pageSection.hidden, true);
         assert.deepEqual(requests, [
-            { action: "list_downloads", page },
+            { action: "list_downloads", page, preview: true },
             { action: "forget_download", id: 3 },
-            { action: "list_downloads", page },
+            { action: "list_downloads", page, preview: true },
             { action: "restore_hidden" },
-            { action: "list_downloads", page },
+            { action: "list_downloads", page, preview: true },
             { action: "show_download", page, id: 1 },
         ]);
     }
@@ -467,7 +544,7 @@ test("popup lists recent moved downloads even from about:newtab", async () => {
     assert.equal(ui.recent.children.length, 1);
     await ui.recent.children[0].children[1].children[0].click();
     assert.deepEqual(requests, [
-        { action: "list_downloads", page: "" },
+        { action: "list_downloads", page: "", preview: true },
         { action: "show_download", page: "", id: 9 },
     ]);
 });
@@ -1147,7 +1224,7 @@ test("popup renders cached downloads immediately while refreshing from native ho
         getElementById: id => elements[id],
         createElement: element,
     };
-    const running = runInNewContext(popup, { URL, TextEncoder, browser: api, document });
+    const running = runInNewContext(popup, { URL, TextEncoder, browser: api, document, setTimeout, clearTimeout });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(elements.files.children.length, 1);
     assert.equal(elements.files.children[0].children[0].children[0].textContent, "cached-ep.mp4");

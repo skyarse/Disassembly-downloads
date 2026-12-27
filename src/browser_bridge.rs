@@ -72,6 +72,8 @@ enum Query {
         candidates: Vec<reverse_download::Candidate>,
         #[serde(default)]
         legacy_before: Option<i64>,
+        #[serde(default)]
+        preview: bool,
     },
     ShowDownload {
         #[serde(default)]
@@ -526,6 +528,15 @@ fn write_bridge_files(home: &Path, config: &Path, data: &Path, script: &str) -> 
         ),
     ] {
         let directory = extensions.join(browser);
+        let versioned;
+        let manifest = if let Some(version) = option_env!("DOWNLOADS_TRIAGE_VERSION") {
+            let mut document: Value = serde_json::from_slice(manifest)?;
+            document["version"] = json!(version);
+            versioned = serde_json::to_vec_pretty(&document)?;
+            versioned.as_slice()
+        } else {
+            manifest
+        };
         refresh_file(&directory.join("manifest.json"), manifest, 0o600)?;
         refresh_file(&directory.join("background.js"), background, 0o600)?;
         for (name, content) in [
@@ -704,9 +715,14 @@ fn handle(request: Request) -> Result<Value> {
             page,
             candidates,
             legacy_before,
+            preview,
         }) => {
-            let mut result =
-                serde_json::to_value(reverse_download::list(&page, &candidates, legacy_before)?)?;
+            let mut result = serde_json::to_value(reverse_download::list(
+                &page,
+                &candidates,
+                legacy_before,
+                preview,
+            )?)?;
             result["ok"] = json!(true);
             Ok(result)
         }
@@ -818,9 +834,24 @@ mod tests {
         let manifest: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(manifest["description"], "SortBox");
         assert!(fs::read_to_string(chromium).unwrap().contains(CHROMIUM_ID));
-        assert!(data
-            .join("browser-extensions/firefox/manifest.json")
-            .is_file());
+        for (browser, source) in [
+            ("firefox", include_str!("../browser-extension/firefox.json")),
+            (
+                "chromium",
+                include_str!("../browser-extension/chromium.json"),
+            ),
+        ] {
+            let path = data
+                .join("browser-extensions")
+                .join(browser)
+                .join("manifest.json");
+            let installed: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let mut expected: Value = serde_json::from_str(source).unwrap();
+            if let Some(version) = option_env!("DOWNLOADS_TRIAGE_VERSION") {
+                expected["version"] = json!(version);
+            }
+            assert_eq!(installed, expected);
+        }
         assert!(data
             .join("browser-extensions/chromium/popup.html")
             .is_file());
