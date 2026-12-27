@@ -107,6 +107,7 @@ Item {
         visible: available
         icon.source: "qrc:/icons/app.svg"
         tooltip: host.tr("tray.tooltip", {
+            name: Qt.application.displayName,
             mode: host.tr(host.mode === "automatic" ? "tray.mode.automatic" : host.mode === "paused" ? "tray.mode.paused" : "tray.mode.manual")
         })
         onActivated: function(reason) {

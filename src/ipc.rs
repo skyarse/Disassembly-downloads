@@ -63,7 +63,7 @@ fn reject_busy(mut stream: UnixStream) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let reply = json!({
         "ok": false,
-        "message": "Sortbox is busy, please try again",
+        "message": "SortBox is busy, please try again",
     });
     if let Ok(encoded) = serde_json::to_vec(&reply) {
         let _ = write_frame(&mut stream, &encoded);

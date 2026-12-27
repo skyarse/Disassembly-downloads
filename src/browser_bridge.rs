@@ -181,7 +181,7 @@ fn browser_targets(
     let manifest = |permission: Value| {
         let mut document = json!({
             "name": HOST,
-            "description": "Sortbox",
+            "description": crate::i18n::text("en", "app.name"),
             "path": wrapper,
             "type": "stdio",
         });
@@ -806,6 +806,8 @@ mod tests {
         let chromium = &regs[1].0;
         let text = fs::read_to_string(firefox).unwrap();
         assert!(text.contains(FIREFOX_ID));
+        let manifest: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(manifest["description"], "SortBox");
         assert!(fs::read_to_string(chromium).unwrap().contains(CHROMIUM_ID));
         assert!(data
             .join("browser-extensions/firefox/manifest.json")

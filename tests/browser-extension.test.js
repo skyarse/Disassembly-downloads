@@ -6,6 +6,15 @@ const { runInNewContext } = require("node:vm");
 
 const background = readFileSync("browser-extension/background.js", "utf8");
 
+function browserI18n(locale) {
+    const language = locale.startsWith("ru") ? "ru" : "en";
+    const messages = JSON.parse(readFileSync(`browser-extension/_locales/${language}/messages.json`, "utf8"));
+    return {
+        getUILanguage: () => locale,
+        getMessage: key => messages[key]?.message || "",
+    };
+}
+
 function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US", sessionStore = null) {
     let onChanged;
     let onCreated;
@@ -15,7 +24,7 @@ function start(browser, item, sendNativeMessage, tabsInput = [], locale = "en-US
         ? tabsInput
         : () => (Array.isArray(tabsInput) ? tabsInput : (tabsInput ? [tabsInput] : []));
     const api = {
-        i18n: { getUILanguage: () => locale },
+        i18n: browserI18n(locale),
         downloads: {
             onCreated: { addListener: callback => { onCreated = callback; } },
             onChanged: { addListener: callback => { onChanged = callback; } },
@@ -231,6 +240,15 @@ test("browser manifests agree with the native messaging allowlist and locale cat
         .digest("hex").slice(0, 32).replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
     assert.ok(bridge.includes('"' + chromiumId + '"'));
     assert.ok(bridge.includes('"' + firefox.browser_specific_settings.gecko.id + '"'));
+    for (const manifest of [firefox, chromium]) {
+        assert.equal(manifest.name, "__MSG_extName__");
+        assert.equal(manifest.action.default_title, manifest.name);
+    }
+    for (const lang of ["en", "ru"]) {
+        const desktop = JSON.parse(readFileSync(`locales/${lang}.json`, "utf8"));
+        assert.equal(desktop["app.name"], "SortBox");
+        assert.equal(browserI18n(lang).getMessage("extName"), desktop["app.name"]);
+    }
     assert.equal(firefox.version, chromium.version);
     assert.equal(
         firefox.browser_specific_settings.gecko.update_url,
@@ -294,7 +312,7 @@ async function openPopup(url, sendNativeMessage, downloads = [], globalName = "b
     };
     const openedTabs = [];
     const api = {
-        i18n: { getUILanguage: () => locale },
+        i18n: browserI18n(locale),
         tabs: {
             query: async () => [{ url }],
             create: async opts => { openedTabs.push(opts.url); },
@@ -342,7 +360,7 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         {
             globalName: "browser",
             locale: "en-US",
-            title: "Sortbox",
+            title: "SortBox",
             pageHeading: "From this page",
             recentHeading: "Recent downloads",
             show: "In Dolphin",
@@ -350,7 +368,7 @@ test("popup shows live page and recent moved downloads in Firefox and Chromium (
         {
             globalName: "chrome",
             locale: "ru-RU",
-            title: "Sortbox",
+            title: "SortBox",
             pageHeading: "С этой страницы",
             recentHeading: "Недавние загрузки",
             show: "В Dolphin",
@@ -462,11 +480,11 @@ test("popup uses browser history for legacy paths and separates host failures", 
         { filename: "/mnt/private/file.zip", url: direct, incognito: true },
         { filename: "/mnt/unrelated/file.zip", url: "https://other.test/file.zip" },
     ]);
-    assert.equal(ui.summary.textContent, "Sortbox");
+    assert.equal(ui.summary.textContent, "SortBox");
     assert.equal(ui.files.children[0].children[0].children[0].textContent, "file.zip");
 
     const failed = await openPopup(page, async () => { throw new Error("host missing"); });
-    assert.equal(failed.summary.textContent, "Could not reach Sortbox");
+    assert.equal(failed.summary.textContent, "Could not reach SortBox");
     assert.equal(failed.files.children.length, 0);
     assert.match(failed.message.textContent, /host missing/);
 
@@ -967,7 +985,7 @@ test("popup renders cached downloads immediately while refreshing from native ho
         "restore-hidden": element(),
     };
     const api = {
-        i18n: { getUILanguage: () => "ru-RU" },
+        i18n: browserI18n("ru-RU"),
         tabs: { query: async () => [{ url: page }] },
         runtime: { sendNativeMessage: () => nativePending },
         downloads: { search: async () => [] },

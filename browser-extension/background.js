@@ -1,4 +1,5 @@
 const api = globalThis.browser ?? globalThis.chrome;
+const appName = api.i18n.getMessage("extName");
 const host = "net.skyarse.downloads_triage";
 const memoryPending = new Map();
 const memoryPageMeta = new Map();
@@ -35,14 +36,12 @@ const RU_ORDINALS = {
 const ROMAN = { II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10 };
 const messages = {
     en: {
-        title: "Sortbox",
         notSaved: "Download source was not saved.",
-        enableIntegration: "Enable browser integration in Sortbox settings.",
+        enableIntegration: `Enable browser integration in ${appName} settings.`,
     },
     ru: {
-        title: "Sortbox",
         notSaved: "Источник загрузки не сохранён.",
-        enableIntegration: "Включите интеграцию в настройках Sortbox.",
+        enableIntegration: `Включите интеграцию в настройках ${appName}.`,
     },
 };
 
@@ -638,7 +637,7 @@ async function status(error = "") {
         } catch {}
     }
     await api.action.setBadgeText({ text: error ? "!" : "" });
-    await api.action.setTitle({ title: error || t("title") });
+    await api.action.setTitle({ title: error || appName });
 }
 
 if (api.runtime?.onMessage?.addListener) {

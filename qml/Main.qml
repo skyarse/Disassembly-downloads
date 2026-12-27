@@ -37,7 +37,7 @@ ApplicationWindow {
     readonly property bool canUnload: !busy && !rootDirty && !anyDialogOpen && Object.keys(selected).length === 0 && Object.keys(destinations).length === 0
     onCanUnloadChanged: if (!visible && canUnload) Qt.callLater(window.unloadClosedWindow)
     visible: true
-    title: tr("app.name")
+    title: Qt.application.displayName
     font.family: "Sans Serif"
     font.pixelSize: 14
     property var strings: ({})
@@ -922,7 +922,7 @@ ApplicationWindow {
         ColumnLayout {
             width: parent.width
             spacing: 16
-            Copy { text: tr("app.name") + " · " + Qt.application.version; font.bold: true }
+            Copy { text: Qt.application.displayName + " · " + Qt.application.version; font.bold: true }
             Small { text: tr("app.about_body"); Layout.fillWidth: true }
             RowLayout { Layout.fillWidth: true; ActionButton { text: tr("app.source_code"); onClicked: openExternalUrl("https://github.com/skyarse/Disassembly-downloads") } Item { Layout.fillWidth: true } ActionButton { text: tr("app.close"); onClicked: aboutDialog.close() } }
         }
@@ -950,7 +950,7 @@ ApplicationWindow {
                         Layout.bottomMargin: 28
                         spacing: 12
                         Rectangle { Layout.preferredWidth: 40; Layout.preferredHeight: 40; radius: 12; color: window.accent; LineIcon { anchors.centerIn: parent; symbol: "download"; ink: "#50320a" } }
-                        Copy { text: tr("app.brand_multiline"); font.pixelSize: 16; font.bold: true; lineHeight: 1.15; Layout.fillWidth: true }
+                        Copy { text: Qt.application.displayName; font.pixelSize: 16; font.bold: true; lineHeight: 1.15; Layout.fillWidth: true }
                     }
                     Repeater {
                         model: [{title: tr("nav.queue"), icon: "queue"}, {title: tr("nav.rules"), icon: "rules"}, {title: tr("nav.categories"), icon: "folder"}, {title: tr("nav.history"), icon: "history"}, {title: tr("nav.settings"), icon: "settings"}]

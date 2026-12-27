@@ -1,4 +1,5 @@
 const api = globalThis.browser ?? globalThis.chrome;
+const appName = api.i18n.getMessage("extName");
 const host = "net.skyarse.downloads_triage";
 const summary = document.getElementById("summary");
 const openAppButton = document.getElementById("open-app");
@@ -21,12 +22,11 @@ const animevostHostRe = /(?:^|\.)(?:animevost\.org|vost\.pw)$/i;
 const cacheKey = "popup_cache_v1";
 const messages = {
     en: {
-        title: "Sortbox",
         checking: "Checking downloads…",
         badReply: "The app returned an unexpected response.",
         requestFailed: "The app could not complete the request.",
-        repairHint: "Click \"Repair browser connection\" in Sortbox settings.",
-        connectTitle: "Could not reach Sortbox",
+        repairHint: `Click "Repair browser connection" in ${appName} settings.`,
+        connectTitle: `Could not reach ${appName}`,
         browserPrefix: "Browser: ",
         listTitle: "Could not load downloads",
         fromThisPage: "From this page",
@@ -46,12 +46,11 @@ const messages = {
         removedGone: "File was deleted or moved outside watched folders.",
     },
     ru: {
-        title: "Sortbox",
         checking: "Ищем загрузки…",
         badReply: "Приложение вернуло непонятный ответ.",
         requestFailed: "Приложение не смогло выполнить запрос.",
         repairHint: "В настройках приложения нажмите «Восстановить связь с браузером».",
-        connectTitle: "Не удалось связаться с Sortbox",
+        connectTitle: `Не удалось связаться с ${appName}`,
         browserPrefix: "Браузер: ",
         listTitle: "Не удалось получить список загрузок",
         fromThisPage: "С этой страницы",
@@ -349,7 +348,7 @@ function renderState() {
     } else if (!visiblePage.length && !visibleRecent.length) {
         summary.textContent = t("noMatches");
     } else {
-        summary.textContent = t("title");
+        summary.textContent = appName;
     }
 
     if (footer && restoreButton) {
@@ -451,7 +450,7 @@ async function load(page) {
 
 async function start() {
     if (document.documentElement) document.documentElement.lang = currentLanguage();
-    if (typeof document.title === "string") document.title = t("title");
+    if (typeof document.title === "string") document.title = appName;
     summary.textContent = t("checking");
     if (filterInput) {
         filterInput.addEventListener("input", () => {
