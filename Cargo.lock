@@ -339,6 +339,7 @@ dependencies = [
  "fs2",
  "globset",
  "libc",
+ "regex-automata",
  "rusqlite",
  "serde",
  "serde_json",

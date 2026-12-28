@@ -1,6 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use fs2::FileExt;
-use globset::{GlobBuilder, GlobMatcher};
+use globset::GlobBuilder;
+use regex_automata::meta::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,6 +33,63 @@ mod moves;
 mod payload;
 pub(crate) mod reverse_download;
 
+#[derive(Clone, Debug)]
+struct NamePattern {
+    source: String,
+    text: Regex,
+    bytes: Regex,
+}
+
+impl NamePattern {
+    fn new(pattern: &str) -> Result<Self> {
+        let glob = GlobBuilder::new(pattern)
+            .case_insensitive(true)
+            .literal_separator(true)
+            .build()?;
+        // globset emits a byte regex with non-ASCII literals encoded as \xHH.
+        // Decode just those bytes, preserving escaped backslashes and glob syntax.
+        let raw = glob.regex();
+        let mut input = raw.trim_start_matches("(?-u)").as_bytes();
+        let mut utf8 = Vec::with_capacity(input.len());
+        while let Some((&byte, rest)) = input.split_first() {
+            input = rest;
+            if byte == b'\\' && !rest.is_empty() {
+                if let [b'x', hi, lo, tail @ ..] = rest {
+                    let value = u8::from_str_radix(std::str::from_utf8(&[*hi, *lo])?, 16)?;
+                    if !value.is_ascii() {
+                        utf8.push(value);
+                        input = tail;
+                        continue;
+                    }
+                }
+                utf8.push(byte);
+                input = &rest[1..];
+                utf8.push(rest[0]);
+            } else {
+                utf8.push(byte);
+            }
+        }
+        let mut builder = Regex::builder();
+        builder.syntax(
+            regex_automata::util::syntax::Config::new()
+                .utf8(false)
+                .dot_matches_new_line(true),
+        );
+        Ok(Self {
+            source: pattern.to_owned(),
+            text: builder.build(std::str::from_utf8(&utf8)?)?,
+            bytes: builder.build(raw)?,
+        })
+    }
+
+    fn is_match(&self, name: &std::ffi::OsStr) -> bool {
+        match name.to_str() {
+            Some(text) => self.text.is_match(text),
+            None => self.bytes.is_match(name.as_bytes()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
@@ -40,7 +98,7 @@ pub struct Condition {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub domain: String,
     #[serde(skip)]
-    compiled: RefCell<Option<GlobMatcher>>,
+    compiled: RefCell<Option<NamePattern>>,
 }
 impl Condition {
     #[cfg(test)]
@@ -81,18 +139,14 @@ impl Condition {
         }
         Ok(())
     }
-    fn glob(&self) -> Result<Ref<'_, GlobMatcher>> {
+    fn glob(&self) -> Result<Ref<'_, NamePattern>> {
         if self
             .compiled
             .borrow()
             .as_ref()
-            .is_none_or(|matcher| matcher.glob().glob() != self.pattern)
+            .is_none_or(|matcher| matcher.source != self.pattern)
         {
-            let matcher = GlobBuilder::new(&self.pattern)
-                .case_insensitive(true)
-                .literal_separator(true)
-                .build()?
-                .compile_matcher();
+            let matcher = NamePattern::new(&self.pattern)?;
             self.compiled.replace(Some(matcher));
         }
         Ok(Ref::map(self.compiled.borrow(), |compiled| {
@@ -107,6 +161,14 @@ impl Condition {
             || path.file_name().is_some_and(|name| {
                 let name = name.as_bytes();
                 self.extensions.iter().any(|extension| {
+                    if !extension.is_ascii() {
+                        return std::str::from_utf8(name).is_ok_and(|text| {
+                            let lower = text.to_lowercase();
+                            lower
+                                .strip_suffix(&extension.to_lowercase())
+                                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+                        });
+                    }
                     let extension = extension.as_bytes();
                     let start = name.len().saturating_sub(extension.len());
                     start > 1
@@ -478,17 +540,21 @@ struct Snapshot {
     directory: bool,
 }
 impl Snapshot {
-    fn read(path: &Path) -> Result<Self> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.is_dir() {
-            return payload::directory_snapshot(path, &metadata);
-        }
-        let mut file = OpenOptions::new()
+    fn open_regular(path: &Path) -> Result<(File, Stamp)> {
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let before = file.metadata()?;
         ensure!(before.is_file(), "Разрешены только обычные файлы");
+        Ok((file, Stamp::of(&before)))
+    }
+    fn read(path: &Path) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_dir() {
+            return payload::directory_snapshot(path, &metadata);
+        }
+        let (mut file, before) = Self::open_regular(path)?;
         let mut digest = Sha256::new();
         let mut buffer = vec![0u8; 1_048_576];
         loop {
@@ -502,7 +568,7 @@ impl Snapshot {
         }
         let after = file.metadata()?;
         ensure!(
-            Stamp::of(&before) == Stamp::of(&after),
+            before == Stamp::of(&after),
             "Файл изменился во время проверки"
         );
         let stamp = Stamp::of(&after);
@@ -558,7 +624,7 @@ impl Snapshot {
 #[derive(Clone)]
 struct Pending {
     path: PathBuf,
-    snapshot: Option<Snapshot>,
+    ready: bool,
     companions: Vec<PathBuf>,
 }
 #[derive(Clone)]
@@ -838,14 +904,38 @@ fn aria2_marker(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("aria2"))
 }
+fn browser_marker(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["part", "crdownload", "partial", "download"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+    })
+}
 fn downloading_paths(paths: &[PathBuf]) -> HashSet<PathBuf> {
     paths
         .iter()
-        .filter(|path| aria2_marker(path))
+        .filter(|path| {
+            aria2_marker(path)
+                || (browser_marker(path)
+                    && fs::symlink_metadata(path.with_extension(""))
+                        .is_ok_and(|m| m.is_file() && m.len() == 0))
+        })
         .map(|path| path.with_extension(""))
         .collect()
 }
-fn has_aria2_marker(path: &Path) -> bool {
+fn has_download_marker(path: &Path) -> bool {
+    // Some downloaders reserve the final name with a zero-length placeholder.
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        let Some(mut siblings) = path.parent().and_then(|p| fs::read_dir(p).ok()) else {
+            return true;
+        };
+        if siblings.any(|entry| match entry {
+            Ok(entry) => browser_marker(&entry.path()) && entry.path().with_extension("") == path,
+            Err(_) => true,
+        }) {
+            return true;
+        }
+    }
     // At action time check every spelling accepted by the scanner without
     // listing an entire downloads folder again for each selected file.
     let mut name = bytes(path).to_owned();
@@ -1085,6 +1175,7 @@ impl Engine {
             ("deferred", "identity", "TEXT"),
             ("manual_only", "identity", "TEXT"),
             ("existing_files", "created_ns", "INTEGER"),
+            ("batch_members", "original_folder", "TEXT"),
         ] {
             if !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -1164,7 +1255,10 @@ impl Engine {
             .context("Не найдена папка автозапуска")?
             .join("autostart"))
     }
-    fn persist(&mut self, mut config: Config) -> Result<()> {
+    fn persist(&mut self, config: Config) -> Result<()> {
+        self.save_settings(config, false)
+    }
+    fn save_settings(&mut self, mut config: Config, importing: bool) -> Result<()> {
         let lang = crate::i18n::resolve_language(&config.language);
         let previous = self.config.watched_folders().collect::<Vec<_>>();
         config.root = self.normalize_source(&config.root, &previous)?;
@@ -1180,10 +1274,7 @@ impl Engine {
         }
         for category in &mut config.categories {
             let folder = Path::new(&category.folder);
-            if folder.is_absolute()
-                && !folder.starts_with(&self.config.root)
-                && !folder.starts_with(&config.root)
-            {
+            if folder.is_absolute() {
                 // Saving another setting must never rebind an existing category through a new symlink.
                 if category.volume.is_some() || category.device.is_some() {
                     if let Some(old) = self.config.categories.iter().find(|old| {
@@ -1203,22 +1294,14 @@ impl Engine {
                 let canonical_folder = folder
                     .canonicalize()
                     .unwrap_or_else(|_| folder.to_path_buf());
-                if canonical_folder.starts_with(&config.root) {
-                    category.device = None;
-                    category.volume = None;
-                    category.folder =
-                        relative_destination_for(&config.root, &canonical_folder, lang)?
-                            .to_string_lossy()
-                            .into_owned();
-                    if config.root.is_dir() {
-                        safe_destination_for(
-                            &config.root,
-                            Path::new(&category.folder),
-                            false,
-                            lang,
-                        )?;
+                // A picked absolute folder is fixed across all sources. Only
+                // explicitly relative folders follow each watched directory.
+                for root in
+                    std::iter::once(&config.root).chain(config.sources.iter().map(|s| &s.path))
+                {
+                    if folder.starts_with(root) {
+                        safe_destination_for(root, folder, false, lang)?;
                     }
-                    continue;
                 }
                 let (device, volume) = self.external_volume(&canonical_folder, None, None)?;
                 category.folder = canonical_folder.to_string_lossy().into_owned();
@@ -1228,13 +1311,7 @@ impl Engine {
             }
             category.device = None;
             category.volume = None;
-            let base = if !folder.starts_with(&config.root) && folder.starts_with(&self.config.root)
-            {
-                &self.config.root
-            } else {
-                &config.root
-            };
-            category.folder = relative_destination_for(base, folder, lang)?
+            category.folder = relative_destination_for(&config.root, folder, lang)?
                 .to_string_lossy()
                 .into_owned();
             if config.root.is_dir() {
@@ -1242,11 +1319,8 @@ impl Engine {
             }
         }
         config.validate()?;
-        if self.first_run || self.config.root != config.root {
+        if self.first_run || self.config.root != config.root || importing {
             config.mode = manual_mode();
-            if self.config.root != config.root {
-                config.only_new = false;
-            }
         }
         let mut needs_preview = config.categories.iter().any(|category| {
             (category.volume.is_some() || category.device.is_some())
@@ -1259,10 +1333,13 @@ impl Engine {
                                 && previous.device == category.device))
                 })
         });
+        let mut baselines = Vec::new();
         for source in config.watched_folders() {
             let old = previous.iter().find(|old| old.path == source.path);
-            if source.only_new && (self.first_run || !old.is_some_and(|old| old.only_new)) {
-                self.record_existing_files(&source.path)?;
+            if source.only_new
+                && (importing || self.first_run || !old.is_some_and(|old| old.only_new))
+            {
+                baselines.push(source.path.clone());
             }
             if old.is_some_and(|old| old.only_new && !source.only_new)
                 || (source.automatic && !old.is_some_and(|old| old.automatic))
@@ -1274,6 +1351,14 @@ impl Engine {
             config.mode = manual_mode();
         }
         config.setup_complete = true;
+        if !baselines.is_empty() {
+            // An unavailable source must not leave the other baselines half-replaced.
+            let tx = self.db.unchecked_transaction()?;
+            for root in baselines {
+                self.record_existing_files(&root)?;
+            }
+            tx.commit()?;
+        }
         self.write_settings(&config)?;
         if self.config.root != config.root {
             self.observed.clear();
@@ -1385,6 +1470,20 @@ impl Engine {
         );
         self.validate_location(&target, false)?;
         let lang = crate::i18n::resolve_language(&self.config.language);
+        // A fixed destination may live in a different watched folder. Its
+        // replacement must also stop moves originating in a healthy source.
+        if let Some(other) = self
+            .config
+            .watched_folders()
+            .find(|source| source.path != root && target.starts_with(&source.path))
+        {
+            ensure!(
+                other.path.canonicalize()? == other.path
+                    && source_matches(&self.db, &other.path, &volume_id(&other.path)?)?,
+                "{}",
+                crate::i18n::text(lang, "err.source_changed")
+            );
+        }
         // Match the saved path before resolving links, including a season subfolder.
         let anchor = self
             .config
@@ -1462,12 +1561,12 @@ impl Engine {
         paths.sort();
         Ok((paths, volume))
     }
-    fn record_existing_files(&mut self, root: &Path) -> Result<()> {
+    fn record_existing_files(&self, root: &Path) -> Result<()> {
         let (paths, volume) = self.source_entries(root)?;
-        let transaction = self.db.transaction()?;
-        transaction.execute("DELETE FROM existing_files WHERE root=?1", [bytes(root)])?;
+        self.db
+            .execute("DELETE FROM existing_files WHERE root=?1", [bytes(root)])?;
         {
-            let mut insert = transaction.prepare(
+            let mut insert = self.db.prepare(
                 "INSERT INTO existing_files(root,path,identity,created_ns) VALUES(?1,?2,?3,?4)",
             )?;
             for path in paths {
@@ -1486,7 +1585,6 @@ impl Engine {
                 }
             }
         }
-        transaction.commit()?;
         Ok(())
     }
     fn read_marks(
@@ -1604,6 +1702,35 @@ impl Engine {
         );
         self.snapshots.insert(path.to_path_buf(), value.clone());
         Ok(value)
+    }
+    // Queue tokens bind the original metadata. Only an action needs the full
+    // content digest. Explicit directory bundles keep their recursive snapshot.
+    fn prepare_action(&mut self, token: &str) -> Result<()> {
+        let lang = crate::i18n::resolve_language(&self.config.language);
+        let pending = self
+            .pending
+            .get(token)
+            .context(crate::i18n::text(lang, "err.preview_stale"))?;
+        ensure!(
+            pending.ready,
+            "{}",
+            crate::i18n::text(lang, "err.preview_stale")
+        );
+        let pending = pending.clone();
+        for path in std::iter::once(pending.path).chain(pending.companions) {
+            let stamp = self
+                .tokens
+                .get(&path)
+                .map(|(stamp, _)| stamp.clone())
+                .context(crate::i18n::text(lang, "err.preview_stale"))?;
+            ensure!(
+                stamp == Stamp::of(&fs::symlink_metadata(&path)?),
+                "{}",
+                crate::i18n::text(lang, "err.file_changed")
+            );
+            self.snapshot(&path, &stamp)?;
+        }
+        Ok(())
     }
     fn scan_at(&mut self, now: Instant) -> Result<()> {
         self.config.validate()?;
@@ -1849,18 +1976,38 @@ impl Engine {
             if season_missing && !directory && !existing {
                 reason = crate::i18n::text(lang, "reason.season_missing");
             }
-            let snapshot = if let Some(error) = bundle_error {
+            let mut blocked = false;
+            let ready = if let Some(error) = bundle_error {
                 reason = format!("{error:#}");
-                None
+                blocked = true;
+                false
             } else if downloading {
                 reason = crate::i18n::text(lang, "reason.downloading");
-                None
+                false
             } else if stable {
-                match self.snapshot(&path, &stamp) {
-                    Ok(value) => Some(value),
+                let check = if directory {
+                    self.snapshot(&path, &stamp).map(|s| s.stamp)
+                } else {
+                    Snapshot::open_regular(&path).map(|(_, current)| current)
+                };
+                match check {
+                    Ok(current) if current == stamp => true,
+                    Ok(_) => {
+                        reason = crate::i18n::text(lang, "err.file_changed");
+                        blocked = true;
+                        false
+                    }
                     Err(error) => {
-                        reason = format!("{error:#}");
-                        None
+                        reason = if error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                        {
+                            crate::i18n::text(lang, "err.read_denied")
+                        } else {
+                            format!("{error:#}")
+                        };
+                        blocked = true;
+                        false
                     }
                 }
             } else {
@@ -1869,7 +2016,7 @@ impl Engine {
                     "reason.waiting",
                     &[("seconds", wait_seconds.to_string())],
                 );
-                None
+                false
             };
             let current_stamp = Stamp::of(&meta);
             let token = match self.tokens.get(&path) {
@@ -1882,12 +2029,12 @@ impl Engine {
                     token
                 }
             };
-            self.queue.push(json!({"id":token, "name":path.file_name().unwrap().to_string_lossy(), "planned_name":planned_name, "path":path.to_string_lossy(), "source":source.path.to_string_lossy(), "size":meta.len(), "mtime":meta.mtime(), "category_id":category_id, "destination":destination, "reason":reason, "ready":snapshot.is_some(), "wait_seconds":wait_seconds, "origin_page":origin_page, "origin_file":origin_file, "origin_host":origin_host.unwrap_or_default(), "action":action, "directory": directory, "manual_only":restored || existing || directory, "automatic":source.automatic}));
+            self.queue.push(json!({"id":token, "name":path.file_name().unwrap().to_string_lossy(), "planned_name":planned_name, "path":path.to_string_lossy(), "source":source.path.to_string_lossy(), "size":meta.len(), "mtime":meta.mtime(), "category_id":category_id, "destination":destination, "reason":reason, "ready":ready, "blocked":blocked, "wait_seconds":wait_seconds, "origin_page":origin_page, "origin_file":origin_file, "origin_host":origin_host.unwrap_or_default(), "action":action, "directory": directory, "manual_only":restored || existing || directory, "automatic":source.automatic}));
             self.pending.insert(
                 token,
                 Pending {
                     path,
-                    snapshot,
+                    ready,
                     companions: Vec::new(),
                 },
             );
@@ -1954,6 +2101,7 @@ impl Engine {
                 continue;
             };
             let mut ready = self.queue[index]["ready"] == true;
+            let mut blocked = self.queue[index]["blocked"] == true;
             let mut manual = self.queue[index]["manual_only"] == true;
             let mut companions = Vec::new();
             let mut waiting_for_temp = false;
@@ -1968,6 +2116,14 @@ impl Engine {
                 }
                 if let Some(&sub_index) = indices.get(&subtitle) {
                     ready &= self.queue[sub_index]["ready"] == true;
+                    if self.queue[sub_index]["blocked"] == true {
+                        blocked = true;
+                        self.queue[index]["reason"] = json!(format!(
+                            "{} — {}",
+                            self.queue[sub_index]["name"].as_str().unwrap_or_default(),
+                            self.queue[sub_index]["reason"].as_str().unwrap_or_default()
+                        ));
+                    }
                     manual |= self.queue[sub_index]["manual_only"] == true;
                     companions.push(subtitle);
                     if let Some(id) = self.queue[sub_index]["id"].as_str() {
@@ -1981,7 +2137,9 @@ impl Engine {
             }
             let row = &mut self.queue[index];
             if waiting_for_temp || !companions.is_empty() {
-                let description = if ready {
+                let description = if blocked {
+                    row["reason"].as_str().unwrap_or_default().to_owned()
+                } else if ready {
                     crate::i18n::format(
                         lang,
                         "reason.with_subtitles",
@@ -1995,6 +2153,7 @@ impl Engine {
                 };
                 row["reason"] = json!(description);
                 row["ready"] = json!(ready);
+                row["blocked"] = json!(blocked);
                 row["companions"] = json!(companions
                     .iter()
                     .map(|path| path.file_name().unwrap().to_string_lossy())
@@ -2010,9 +2169,7 @@ impl Engine {
             }
             row["id"] = json!(token);
             pending.companions = companions;
-            if !ready {
-                pending.snapshot = None;
-            }
+            pending.ready = ready;
             self.pending.insert(token, pending);
         }
         self.queue
@@ -2073,7 +2230,6 @@ impl Engine {
                 }
             };
             let source = pending.path.clone();
-            let snapshot = pending.snapshot.clone();
             let held = pending.companions.clone();
             let last_id = self.last_operation_id()?;
             match self.move_one_in_batch(&token, &folder, batch_id) {
@@ -2086,8 +2242,12 @@ impl Engine {
                             .unwrap()
                             .join(&folder)
                             .join(source.file_name().unwrap());
-                        self.db.execute("INSERT INTO operations(source,destination,snapshot,state,message) VALUES(?1,?2,?3,'error',?4)",
-                            params![bytes(&source), bytes(&target), serde_json::to_string(&snapshot)?, format!("{error:#}")])?;
+                        self.record_move_error(
+                            &source,
+                            &target,
+                            self.snapshots.get(&source),
+                            &error,
+                        )?;
                     }
                     for path in std::iter::once(&source).chain(held.iter()) {
                         remember_manual(&self.db, path)?;
@@ -2170,6 +2330,40 @@ impl Engine {
         let batch = self.new_batch()?;
         self.move_one_in_batch(token, folder, batch)
     }
+    fn check_restore_folder(&self, id: i64, source: &Path, fallback_device: u64) -> Result<u64> {
+        let parent = source.parent().context("Нет исходной папки")?;
+        let saved = self
+            .db
+            .query_row(
+                "SELECT original_device, original_folder FROM batch_members WHERE operation=?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        let meta = fs::symlink_metadata(parent)?;
+        let volume = volume_id(parent)?;
+        // Legacy entries may have a device number instead of a volume ID,
+        // and can only rely on the current binding to identify the folder.
+        let matches = match saved {
+            Some((device, folder)) => {
+                let same_volume = device
+                    .parse::<u64>()
+                    .map_or_else(|_| device == volume, |dev| dev == meta.dev());
+                same_volume
+                    && folder.is_none_or(|identity| identity == mark_identity(&volume, &meta))
+            }
+            None => meta.dev() == fallback_device,
+        };
+        ensure!(
+            matches
+                && meta.is_dir()
+                && parent.canonicalize()? == parent
+                && source_matches(&self.db, parent, &volume)?,
+            "{}",
+            crate::i18n::text(&self.config.language, "err.restore_folder_changed")
+        );
+        Ok(meta.dev())
+    }
     fn undo(&mut self, id: i64) -> Result<()> {
         let (source, destination, snapshot, state): (Vec<u8>, Vec<u8>, String, String) =
             self.db.query_row(
@@ -2188,44 +2382,7 @@ impl Engine {
         );
         let snapshot: Snapshot = serde_json::from_str(&snapshot)?;
         snapshot.verify_stamp(&destination)?;
-        ensure!(
-            source.parent().is_some_and(Path::is_dir),
-            "Исходная папка недоступна"
-        );
-        let original_device = self.db.query_row(
-            "SELECT original_device FROM batch_members WHERE operation=?1",
-            [id],
-            |row| row.get::<_, String>(0),
-        );
-        let original_parent = source.parent().context("Нет исходной папки")?;
-        ensure!(
-            original_parent.canonicalize()? == original_parent,
-            "Диск исходной папки отключён или изменился"
-        );
-        let current_dev = fs::metadata(original_parent)?.dev();
-        let current_volume = volume_id(original_parent)?;
-        match original_device {
-            Ok(expected) => {
-                if let Ok(legacy_dev) = expected.parse::<u64>() {
-                    ensure!(
-                        current_dev == legacy_dev,
-                        "Диск исходной папки отключён или изменился"
-                    );
-                } else {
-                    ensure!(
-                        current_volume == expected,
-                        "Диск исходной папки отключён или изменился"
-                    );
-                }
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                ensure!(
-                    current_dev == snapshot.stamp.dev,
-                    "Диск исходной папки отключён или изменился"
-                );
-            }
-            Err(error) => return Err(error.into()),
-        }
+        let current_dev = self.check_restore_folder(id, &source, snapshot.stamp.dev)?;
         let transaction = self.db.transaction()?;
         transaction.execute(
             "INSERT OR IGNORE INTO manual_only(path) VALUES(?1)",
@@ -2550,15 +2707,38 @@ impl Engine {
             "save" => {
                 let mut config: Config = serde_json::from_value(request["config"].clone())?;
                 config.autostart = self.config.autostart;
+                ensure!(
+                    !self.first_run || request["confirm_root"] == true,
+                    "{}",
+                    crate::i18n::text(lang, "err.setup_first")
+                );
                 self.persist(config)?;
                 self.scan_at(Instant::now())?;
                 let updated_lang = crate::i18n::resolve_language(&self.config.language);
                 self.message = crate::i18n::text(updated_lang, "notice.settings_saved");
             }
             "test" => {
+                ensure!(
+                    !self.first_run,
+                    "{}",
+                    crate::i18n::text(lang, "err.setup_first")
+                );
                 let condition: Condition = serde_json::from_value(request["condition"].clone())?;
                 condition.validate_for(lang)?;
                 let scope: Option<PathBuf> = serde_json::from_value(request["source"].clone())?;
+                if let Some(root) = &scope {
+                    ensure!(
+                        self.config
+                            .watched_folders()
+                            .any(|source| source.path == *root),
+                        "{}",
+                        crate::i18n::format(
+                            lang,
+                            "rules.missing_source",
+                            &[("path", root.display().to_string())]
+                        )
+                    );
+                }
                 let multiple = !self.config.sources.is_empty();
                 let origins_db = download_origin::open_readonly(&self.state_directory);
                 let mut unavailable = Vec::new();
@@ -2629,7 +2809,7 @@ impl Engine {
                         Ok(group) => groups.push(group),
                         Err(error) => {
                             if let Some(pending) = self.pending.get(token) {
-                                if let Some(snapshot) = &pending.snapshot {
+                                if pending.ready {
                                     let destination = pending
                                         .path
                                         .parent()
@@ -2639,7 +2819,7 @@ impl Engine {
                                     self.record_move_error(
                                         &pending.path,
                                         &destination,
-                                        snapshot,
+                                        self.snapshots.get(&pending.path),
                                         &error,
                                     )?;
                                 }
@@ -2652,6 +2832,13 @@ impl Engine {
                     .iter()
                     .flat_map(|group| &group.entries)
                     .collect::<Vec<_>>();
+                let mut identities = HashSet::new();
+                ensure!(
+                    entries.iter().all(|item| identities
+                        .insert((item.snapshot.stamp.dev, item.snapshot.stamp.ino))),
+                    "{}",
+                    crate::i18n::text(lang, "err.linked_selection")
+                );
                 ensure!(
                     entries
                         .iter()
@@ -2709,7 +2896,7 @@ impl Engine {
                                 self.record_move_error(
                                     &item.source,
                                     &item.destination,
-                                    &item.snapshot,
+                                    Some(&item.snapshot),
                                     &error,
                                 )?;
                             }
@@ -2863,13 +3050,8 @@ impl Engine {
                     crate::i18n::text(lang, "err.settings_too_large")
                 );
                 let mut config: Config = serde_json::from_slice(&fs::read(path)?)?;
-                config.mode = manual_mode();
-                config.only_new = false;
-                for source in &mut config.sources {
-                    source.only_new = false;
-                }
                 config.autostart = self.config.autostart;
-                self.persist(config)?;
+                self.save_settings(config, true)?;
                 self.scan_at(Instant::now())?;
                 let updated_lang = crate::i18n::resolve_language(&self.config.language);
                 self.message = crate::i18n::text(updated_lang, "notice.settings_imported");
@@ -2951,6 +3133,8 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+    mod queue;
+    mod settings;
     use super::*;
     use tempfile::TempDir;
 

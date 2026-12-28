@@ -656,7 +656,7 @@ fn can_instant_rename_with_settings(
         || settings.mode != "automatic"
         || settings.validate().is_err()
         || settings.excluded(path, origin_host)
-        || super::has_aria2_marker(path)
+        || super::has_download_marker(path)
     {
         return false;
     }

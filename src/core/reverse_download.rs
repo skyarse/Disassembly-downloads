@@ -1282,7 +1282,7 @@ mod tests {
         engine
             .db
             .execute(
-                "INSERT INTO batch_members VALUES(1,1,1,?1)",
+                "INSERT INTO batch_members(operation,batch,group_head,original_device) VALUES(1,1,1,?1)",
                 [snapshot.stamp.dev.to_string()],
             )
             .unwrap();

@@ -98,7 +98,7 @@ impl Engine {
         );
         self.validate_location(path, true)?;
         ensure!(
-            !has_aria2_marker(path),
+            !has_download_marker(path),
             "{}",
             crate::i18n::text(
                 crate::i18n::resolve_language(&self.config.language),
@@ -109,20 +109,18 @@ impl Engine {
     }
 
     pub(super) fn plan_group(
-        &self,
+        &mut self,
         token: &str,
         folder: &str,
         reserved: &mut HashSet<PathBuf>,
         bundle: bool,
     ) -> Result<MoveGroup> {
+        self.prepare_action(token)?;
         let pending = self
             .pending
             .get(token)
             .context("Предпросмотр устарел. Обновите очередь")?;
-        let snapshot = pending
-            .snapshot
-            .as_ref()
-            .context("Файл ещё не готов к перемещению")?;
+        let snapshot = &self.snapshots[&pending.path];
         let root = self.registered_root(&pending.path)?;
         let (directory, device) = self.resolve_destination(root, Path::new(folder), false)?;
         ensure!(
@@ -226,12 +224,12 @@ impl Engine {
         &self,
         source: &Path,
         destination: &Path,
-        snapshot: &Snapshot,
+        snapshot: Option<&Snapshot>,
         error: &anyhow::Error,
     ) -> Result<()> {
         self.db.execute(
             "INSERT INTO operations(source,destination,snapshot,state,message) VALUES(?1,?2,?3,'error',?4)",
-            params![bytes(source), bytes(destination), serde_json::to_string(snapshot)?, format!("{error:#}")],
+            params![bytes(source), bytes(destination), serde_json::to_string(&snapshot)?, format!("{error:#}")],
         )?;
         Ok(())
     }
@@ -280,15 +278,17 @@ impl Engine {
             )?.query_map([group], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,String>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let preflight = (|| -> Result<()> {
-                for (_, source, destination, snapshot) in &rows {
+                for (id, source, destination, snapshot) in &rows {
                     let source = from_bytes(source.clone());
+                    let snapshot = serde_json::from_str::<Snapshot>(snapshot)?;
+                    self.check_restore_folder(*id, &source, snapshot.stamp.dev)?;
                     ensure!(
                         !present(&source),
                         "Исходный путь уже занят: {}",
                         source.display()
                     );
                     let target = from_bytes(destination.clone());
-                    serde_json::from_str::<Snapshot>(snapshot)?
+                    snapshot
                         .verify_entry(&target)
                         .with_context(|| target.display().to_string())?;
                 }
@@ -311,6 +311,33 @@ impl Engine {
         Ok((restored, errors))
     }
 
+    fn check_subtitles(&self, pending: &Pending) -> Result<()> {
+        if !media::video(&pending.path) {
+            return Ok(());
+        }
+        let root = self.registered_root(&pending.path)?;
+        let origins_db = download_origin::open_readonly(&self.state_directory);
+        let current = self.subtitle_catalog(&self.source_entries(root)?.0, origins_db.as_ref());
+        let actual = current
+            .files
+            .get(&pending.path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let changed = crate::i18n::text(&self.config.language, "err.subtitles_changed");
+        // A second video may have made previously paired subtitles ambiguous.
+        ensure!(
+            pending.companions.iter().all(|sub| actual.contains(sub)),
+            "{changed}"
+        );
+        for sub in actual {
+            ensure!(
+                pending.companions.contains(sub) || self.is_deferred(sub)?,
+                "{changed}"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn execute_groups(&mut self, groups: &[MoveGroup], batch: i64) -> Result<()> {
         let mut paths = HashSet::new();
         for group in groups {
@@ -318,26 +345,15 @@ impl Engine {
             ensure!(
                 self.pending
                     .get(&group.token)
-                    .is_some_and(|item| item.snapshot.is_some()),
+                    .is_some_and(|item| item.ready),
                 "{}",
                 crate::i18n::text(&self.config.language, "err.preview_stale")
             );
             let root = self.registered_root(&primary.source)?;
             let (directory, device) =
                 self.resolve_destination(root, Path::new(&group.folder), false)?;
-            if !primary.snapshot.directory && media::video(&primary.source) {
-                let origins_db = download_origin::open_readonly(&self.state_directory);
-                let current =
-                    self.subtitle_catalog(&self.source_entries(root)?.0, origins_db.as_ref());
-                if let Some(subtitles) = current.files.get(&primary.source) {
-                    for subtitle in subtitles {
-                        if group.entries.iter().any(|entry| &entry.source == subtitle) {
-                            continue;
-                        }
-                        let deferred = self.is_deferred(subtitle)?;
-                        ensure!(deferred, "Появились новые субтитры. Обновите предпросмотр");
-                    }
-                }
+            if !primary.snapshot.directory {
+                self.check_subtitles(&self.pending[&group.token])?;
             }
             for item in &group.entries {
                 ensure!(
@@ -370,9 +386,15 @@ impl Engine {
             let head = *group_head.get_or_insert(id);
             let source_parent = item.source.parent().context("Нет исходной папки")?;
             let original_volume = volume_id(source_parent)?;
+            let folder = mark_identity(&original_volume, &fs::symlink_metadata(source_parent)?);
+            ensure!(
+                source_matches(&transaction, source_parent, &original_volume)?,
+                "{}",
+                crate::i18n::text(&self.config.language, "err.source_changed")
+            );
             transaction.execute(
-                "INSERT INTO batch_members(operation,batch,group_head,original_device) VALUES(?1,?2,?3,?4)",
-                params![id, batch, head, original_volume],
+                "INSERT INTO batch_members(operation,batch,group_head,original_device,original_folder) VALUES(?1,?2,?3,?4,?5)",
+                params![id, batch, head, original_volume, folder],
             )?;
             operations.push((id, group, item));
         }
@@ -482,8 +504,11 @@ impl Engine {
         device: u64,
     ) -> Result<Snapshot> {
         expected.verify(source)?;
+        if direction == "undo" {
+            self.check_restore_folder(id, destination, device)?;
+        }
         ensure!(
-            !has_aria2_marker(source),
+            !has_download_marker(source),
             "{}",
             crate::i18n::text(&self.config.language, "reason.downloading")
         );
@@ -549,10 +574,13 @@ impl Engine {
             "Диск назначения отключён или изменился"
         );
         ensure!(
-            !has_aria2_marker(source),
+            !has_download_marker(source),
             "{}",
             crate::i18n::text(&self.config.language, "reason.downloading")
         );
+        if direction == "undo" {
+            self.check_restore_folder(id, destination, device)?;
+        }
         rename_noreplace(&temporary, destination)?;
         expected.verify_stamp(source)?;
         rename_noreplace(source, &holding)?;
@@ -624,6 +652,10 @@ impl Engine {
             "Копирование было прервано. Проверьте исходный и конечный пути".to_owned();
         if present(&holding) {
             if source_parent_ok
+                && (direction != "move"
+                    || self
+                        .check_restore_folder(id, old, expected.stamp.dev)
+                        .is_ok())
                 && missing(old)
                 && Snapshot::read(&holding).is_ok_and(|snapshot| expected.same_content(&snapshot))
                 && rename_noreplace(&holding, old).is_ok()
@@ -642,11 +674,16 @@ impl Engine {
         Ok(Some((false, None, message)))
     }
 
-    pub(super) fn find_duplicates(&self, token: &str, root: &Path) -> Result<(Vec<String>, usize)> {
+    pub(super) fn find_duplicates(
+        &mut self,
+        token: &str,
+        root: &Path,
+    ) -> Result<(Vec<String>, usize)> {
+        self.prepare_action(token)?;
         let item = self.pending.get(token).context("Предпросмотр устарел")?;
-        let source = item
-            .snapshot
-            .as_ref()
+        let source = self
+            .snapshots
+            .get(&item.path)
             .filter(|snapshot| !snapshot.directory)
             .context("Выберите готовый файл")?;
         source.verify(&item.path)?;
@@ -693,32 +730,37 @@ impl Engine {
         Ok((result, skipped))
     }
 
-    pub(super) fn trash_selection(&self, ids: &[String]) -> Result<Vec<(PathBuf, Snapshot)>> {
+    pub(super) fn trash_selection(&mut self, ids: &[String]) -> Result<Vec<(PathBuf, Snapshot)>> {
         let lang = crate::i18n::resolve_language(&self.config.language);
         let mut seen = HashSet::new();
+        let mut identities = HashSet::new();
         let mut files = Vec::new();
+        for id in ids {
+            self.prepare_action(id)?;
+        }
         for id in ids {
             let item = self
                 .pending
                 .get(id)
                 .with_context(|| crate::i18n::text(lang, "err.preview_stale"))?;
-            let primary = item
-                .snapshot
-                .as_ref()
-                .with_context(|| crate::i18n::text(lang, "err.not_ready_trash"))?;
+            if !self.snapshots[&item.path].directory {
+                self.check_subtitles(item)?;
+            }
             for path in std::iter::once(&item.path).chain(&item.companions) {
                 if !seen.insert(path) {
                     continue;
                 }
                 self.registered_root(path)?;
-                let snapshot = if path == &item.path {
-                    primary
-                } else {
-                    self.snapshots
-                        .get(path)
-                        .with_context(|| crate::i18n::text(lang, "err.preview_stale"))?
-                };
+                let snapshot = self
+                    .snapshots
+                    .get(path)
+                    .with_context(|| crate::i18n::text(lang, "err.not_ready_trash"))?;
                 snapshot.verify_entry(path)?;
+                ensure!(
+                    identities.insert((snapshot.stamp.dev, snapshot.stamp.ino)),
+                    "{}",
+                    crate::i18n::text(lang, "err.linked_selection")
+                );
                 files.push((path.clone(), snapshot.clone()));
             }
         }
