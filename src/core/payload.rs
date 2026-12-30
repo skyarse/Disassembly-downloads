@@ -239,7 +239,7 @@ pub(super) fn directory_snapshot(path: &Path, metadata: &fs::Metadata) -> Result
     );
     Ok(Snapshot {
         stamp,
-        hash: format!("{:x}", digest.finalize()),
+        hash: super::sha256_hex(digest),
         directory: true,
     })
 }

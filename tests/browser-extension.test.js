@@ -91,7 +91,7 @@ test("matches background source tab by origin even after switching tabs and acro
         fileSize: 100,
     };
     const first = start("chrome", item, async () => ({ ok: true }), [
-        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 300 },
+        { url: "http://127.0.0.1:8080/", active: true, lastAccessed: 300 },
         {
             url: "https://github.com/skyarse/Disassembly-downloads/releases/tag/v0.1.5?utm_medium=social#assets",
             active: false,
@@ -103,7 +103,7 @@ test("matches background source tab by origin even after switching tabs and acro
         sent.push(JSON.parse(JSON.stringify(payload)));
         return { ok: true };
     }, [
-        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 400 },
+        { url: "http://127.0.0.1:8080/", active: true, lastAccessed: 400 },
     ], "en-US", sessionStore);
     await restarted.handler({ id: 7, state: { current: "complete" } });
     assert.equal(
@@ -116,7 +116,7 @@ test("matches background source tab by origin even after switching tabs and acro
 test("resolves blob and same-site downloads without attaching unrelated active tabs", async () => {
     const sent = [];
     const openTabs = [
-        { url: "http://192.168.1.113:7681/", active: true, lastAccessed: 500 },
+        { url: "http://127.0.0.1:8080/", active: true, lastAccessed: 500 },
         { url: "https://v2.vost.pw/tip/tv/3485-sword.html", active: false, lastAccessed: 400 },
     ];
     const blobRun = start("browser", {
@@ -169,7 +169,7 @@ test("resolves blob and same-site downloads without attaching unrelated active t
     assert.equal(sent[2].file, "https://unrelated-cdn.example/random.bin");
 
     const iframeTabs = [
-        { url: "http://192.168.1.113:7681/", title: "Utaru", active: true, lastAccessed: 600 },
+        { url: "http://127.0.0.1:8080/", title: "Example", active: true, lastAccessed: 600 },
         {
             url: "https://v14.vost.pw/tip/tv/4056-tensei-shitara-ken-deshita-ii.html",
             title: "О моём перерождении в меч (второй сезон) [1-11 из 12]",

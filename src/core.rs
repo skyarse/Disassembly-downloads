@@ -539,6 +539,15 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "is_false")]
     directory: bool,
 }
+fn sha256_hex(digest: Sha256) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 impl Snapshot {
     fn open_regular(path: &Path) -> Result<(File, Stamp)> {
         let file = OpenOptions::new()
@@ -578,7 +587,7 @@ impl Snapshot {
         );
         Ok(Self {
             stamp,
-            hash: format!("{:x}", digest.finalize()),
+            hash: sha256_hex(digest),
             directory: false,
         })
     }
