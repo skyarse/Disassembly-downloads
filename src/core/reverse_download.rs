@@ -1277,6 +1277,7 @@ mod tests {
         let snapshot = Snapshot::read(&first).unwrap();
         let device = fs::metadata(other.path()).unwrap().dev();
         assert_ne!(snapshot.stamp.dev, device);
+        engine.source_entries(temp.path()).unwrap();
         engine.db.execute("INSERT INTO operations(id,source,destination,snapshot,state) VALUES(1,?1,?2,?3,'planned')",
             params![bytes(&first), bytes(&target), serde_json::to_string(&snapshot).unwrap()]).unwrap();
         engine

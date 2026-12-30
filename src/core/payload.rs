@@ -2,6 +2,7 @@ use super::{bytes, download_origin, sync_dir, Snapshot, Stamp};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CStr,
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -265,40 +266,108 @@ fn best_effort_metadata(file: &File, metadata: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-// Copy only the two URL attributes understood by Dolphin. Some file systems
-// have no user xattrs. As when recording a download, these hints are optional.
-fn copy_origin_attributes(source: &File, target: &File) {
-    for name in [c"user.xdg.origin.url", c"user.xdg.referrer.url"] {
-        let mut value = [0u8; 16384];
-        let count = unsafe {
-            libc::fgetxattr(
-                source.as_raw_fd(),
+fn read_attribute(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+    let fd = file.as_raw_fd();
+    let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+    if size < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(error),
+        };
+    }
+    let mut value = vec![0u8; size as usize];
+    let count =
+        unsafe { libc::fgetxattr(fd, name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count != size {
+        return Err(io::Error::from_raw_os_error(libc::ERANGE));
+    }
+    Ok(Some(value))
+}
+
+// Keep user annotations byte-for-byte, but only propagate trusted web links.
+fn dolphin_attributes(file: &File) -> io::Result<Vec<(&'static CStr, Vec<u8>)>> {
+    let mut attributes = Vec::new();
+    for (name, link) in [
+        (c"user.xdg.tags", false),
+        (c"user.xdg.comment", false),
+        (c"user.baloo.rating", false),
+        (c"user.xdg.origin.url", true),
+        (c"user.xdg.referrer.url", true),
+    ] {
+        if let Some(value) = read_attribute(file, name)? {
+            if link
+                && !std::str::from_utf8(&value)
+                    .is_ok_and(|url| !download_origin::web_url(url).is_empty())
+            {
+                continue;
+            }
+            attributes.push((name, value));
+        }
+    }
+    Ok(attributes)
+}
+
+fn copy_dolphin_attributes(source: &File, target: &File, language: &str) -> Result<()> {
+    let context = || crate::i18n::text(language, "err.copy_attributes");
+    for (name, value) in dolphin_attributes(source).with_context(context)? {
+        let result = unsafe {
+            libc::fsetxattr(
+                target.as_raw_fd(),
                 name.as_ptr(),
-                value.as_mut_ptr().cast(),
+                value.as_ptr().cast(),
                 value.len(),
+                0,
             )
         };
-        if count <= 0 {
-            continue;
+        if result < 0 {
+            return Err(io::Error::last_os_error()).context(context());
         }
-        let Ok(url) = std::str::from_utf8(&value[..count as usize]) else {
-            continue;
-        };
-        if !download_origin::web_url(url).is_empty() {
-            unsafe {
-                libc::fsetxattr(
-                    target.as_raw_fd(),
-                    name.as_ptr(),
-                    url.as_ptr().cast(),
-                    url.len(),
-                    0,
-                );
-            }
+    }
+    Ok(())
+}
+
+// File content hashes do not include annotations. Compare the published copy
+// with the held original before removing even the first member of a bundle.
+pub(super) fn verify_dolphin_attributes(
+    source: &Path,
+    destination: &Path,
+    tree: Option<&TreeManifest>,
+    language: &str,
+) -> Result<()> {
+    let attributes = |path: &Path| {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        dolphin_attributes(&file)
+    };
+    let check = |from: &Path, to: &Path| -> Result<()> {
+        let context = || crate::i18n::text(language, "err.copy_attributes");
+        ensure!(
+            attributes(from).with_context(context)? == attributes(to).with_context(context)?,
+            "{}",
+            context()
+        );
+        Ok(())
+    };
+    if let Some(tree) = tree {
+        for entry in &tree.entries {
+            check(
+                &source.join(&entry.relative),
+                &destination.join(&entry.relative),
+            )?;
         }
+        Ok(())
+    } else {
+        check(source, destination)
     }
 }
 
-fn copy_regular(source: &Path, target: &mut File) -> Result<()> {
+fn copy_regular(source: &Path, target: &mut File, language: &str) -> Result<()> {
     let mut source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -319,7 +388,7 @@ fn copy_regular(source: &Path, target: &mut File) -> Result<()> {
         Stamp::of(&source.metadata()?) == Stamp::of(&before),
         "Исходник изменился при копировании"
     );
-    copy_origin_attributes(&source, target);
+    copy_dolphin_attributes(&source, target, language)?;
     best_effort_metadata(target, &before)?;
     target.sync_all()?;
     Ok(())
@@ -334,7 +403,13 @@ fn create_regular(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Result<()> {
+fn copy_directory(
+    source: &Path,
+    target: &Path,
+    device: u64,
+    depth: usize,
+    language: &str,
+) -> Result<()> {
     ensure!(depth <= 128, "Слишком глубокая вложенность папок");
     let metadata = fs::symlink_metadata(source)?;
     ensure!(
@@ -350,35 +425,45 @@ fn copy_directory(source: &Path, target: &Path, device: u64, depth: usize) -> Re
         match child.file_type() {
             kind if kind.is_dir() => {
                 fs::create_dir(&dst)?;
-                copy_directory(&path, &dst, device, depth + 1)?;
+                copy_directory(&path, &dst, device, depth + 1, language)?;
             }
             kind if kind.is_file() => {
-                copy_regular(&path, &mut create_regular(&dst)?)?;
+                copy_regular(&path, &mut create_regular(&dst)?, language)?;
             }
             _ => anyhow::bail!("Комплект содержит ссылку или особый файл"),
         }
     }
     let directory = File::open(target)?;
+    let original = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(source)?;
+    copy_dolphin_attributes(&original, &directory, language)?;
     best_effort_metadata(&directory, &metadata)?;
     directory.sync_all()?;
     Ok(())
 }
 
-pub(super) fn stage(source: &Path, temporary: &Path, expected: &Snapshot) -> Result<Snapshot> {
+pub(super) fn stage(
+    source: &Path,
+    temporary: &Path,
+    expected: &Snapshot,
+    language: &str,
+) -> Result<Snapshot> {
     // A partial copy can already contain writes from a different process.
     // On failure leave it at the temporary path recorded in the journal.
     if expected.directory {
         fs::create_dir(temporary)?;
-        copy_directory(source, temporary, expected.stamp.dev, 0)?;
+        copy_directory(source, temporary, expected.stamp.dev, 0, language)?;
     } else {
-        copy_regular(source, &mut create_regular(temporary)?)?;
+        copy_regular(source, &mut create_regular(temporary)?, language)?;
     }
     // Read the bytes that actually reached the copy, including regular files.
     let snapshot = Snapshot::read(temporary)?;
     ensure!(
         expected.same_payload(&snapshot),
         "{}",
-        crate::i18n::text(crate::i18n::configured_language(), "err.copy_changed")
+        crate::i18n::text(language, "err.copy_changed")
     );
     sync_dir(
         temporary

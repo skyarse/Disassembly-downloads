@@ -558,8 +558,14 @@ impl Engine {
         } else {
             None
         };
-        let staged = payload::stage(source, &temporary, expected)
-            .with_context(|| format!("Не удалось подготовить копию: {}", temporary.display()))?;
+        let staged = payload::stage(source, &temporary, expected, &self.config.language)
+            .with_context(|| {
+                crate::i18n::format(
+                    &self.config.language,
+                    "err.stage_copy",
+                    &[("path", temporary.display().to_string())],
+                )
+            })?;
         self.db.execute(
             "UPDATE copies SET fingerprint=?2 WHERE operation=?1",
             params![id, serde_json::to_string(&staged)?],
@@ -833,6 +839,7 @@ fn finish_copy(
             "{}",
             crate::i18n::text(language, "err.file_changed")
         );
+        payload::verify_dolphin_attributes(holding, destination, source_tree, language)?;
         if let Some(tree) = source_tree {
             tree.verify(holding, true)?;
         }
@@ -1116,7 +1123,7 @@ mod tests {
             fs::write(source.join("data/save"), b"initial").unwrap();
             let expected = Snapshot::read(&source).unwrap();
             let manifest = payload::tree_manifest(&source).unwrap();
-            let staged = payload::stage(&source, &destination, &expected).unwrap();
+            let staged = payload::stage(&source, &destination, &expected, "en").unwrap();
             rename_noreplace(&source, &holding).unwrap();
             if edit_source {
                 fs::write(holding.join("data/save"), b"updated").unwrap();
@@ -1145,6 +1152,53 @@ mod tests {
                 assert_eq!(fs::read(destination.join("data/save")).unwrap(), b"changed");
             }
         }
+    }
+
+    #[test]
+    fn missing_dolphin_tag_in_copy_keeps_the_whole_original_bundle() {
+        let from = tempfile::tempdir().unwrap();
+        let to = other_device();
+        let source = from.path().join("Album");
+        let holding = from.path().join(".original.part");
+        let destination = to.path().join("Album");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("sub/a.png"), b"a").unwrap();
+        fs::write(source.join("sub/b.png"), b"b").unwrap();
+        let tag = c"user.xdg.tags";
+        let original = File::open(source.join("sub/a.png")).unwrap();
+        let result = unsafe {
+            libc::fsetxattr(
+                original.as_raw_fd(),
+                tag.as_ptr(),
+                b"keep".as_ptr().cast(),
+                4,
+                0,
+            )
+        };
+        assert_eq!(result, 0);
+        let expected = Snapshot::read(&source).unwrap();
+        let manifest = payload::tree_manifest(&source).unwrap();
+        let staged = payload::stage(&source, &destination, &expected, "en").unwrap();
+        let copy = File::open(destination.join("sub/a.png")).unwrap();
+        assert_eq!(
+            unsafe { libc::fremovexattr(copy.as_raw_fd(), tag.as_ptr()) },
+            0
+        );
+        rename_noreplace(&source, &holding).unwrap();
+        let error = finish_copy(
+            &source,
+            &holding,
+            &destination,
+            &expected,
+            &staged,
+            Some(&manifest),
+            "en",
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("Dolphin"));
+        assert!(!holding.exists());
+        assert_eq!(fs::read(source.join("sub/a.png")).unwrap(), b"a");
+        assert_eq!(fs::read(source.join("sub/b.png")).unwrap(), b"b");
     }
 
     #[test]

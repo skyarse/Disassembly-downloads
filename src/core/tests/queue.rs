@@ -1,5 +1,15 @@
 use super::*;
 
+fn simulate_legacy_journal(engine: &Engine) {
+    engine
+        .db
+        .execute_batch(
+            "ALTER TABLE batch_members DROP COLUMN original_folder;
+         ALTER TABLE source_folders DROP COLUMN bound_after;",
+        )
+        .unwrap();
+}
+
 #[test]
 fn undo_remembers_source_after_unwatch_restart_and_same_disk_replacement() {
     let (temp, mut engine) = fixture();
@@ -40,10 +50,7 @@ fn old_journal_upgrades_and_undo_still_checks_the_watched_folder() {
     let id = ready(&mut engine);
     engine.move_one(&id, archive.to_str().unwrap()).unwrap();
     let batch = engine.history().unwrap()[0]["batch"].clone();
-    engine
-        .db
-        .execute_batch("ALTER TABLE batch_members DROP COLUMN original_folder")
-        .unwrap();
+    simulate_legacy_journal(&engine);
     drop(engine);
 
     let parked = temp.path().join("offline");
@@ -60,6 +67,121 @@ fn old_journal_upgrades_and_undo_still_checks_the_watched_folder() {
     fs::rename(parked, &root).unwrap();
     assert_eq!(command(&mut engine, undo)["error"], "");
     assert_eq!(fs::read(root.join("a.png")).unwrap(), b"a");
+}
+
+#[test]
+fn legacy_undo_rejects_missing_and_recreated_source_bindings() {
+    let (temp, mut engine) = fixture();
+    let root = engine.config.root.clone();
+    let archive = temp.path().join("Archive");
+    fs::create_dir(&archive).unwrap();
+    fs::write(root.join("note.txt"), b"original").unwrap();
+    let token = ready(&mut engine);
+    engine.move_one(&token, archive.to_str().unwrap()).unwrap();
+    let record = engine.history().unwrap().remove(0);
+    let undo = json!({"op":"undo","id":record["id"]});
+    let batch = json!({"op":"undo_batch","id":record["batch"]});
+    let mut cfg = engine.config.clone();
+    cfg.root = temp.path().join("New inbox");
+    fs::create_dir(&cfg.root).unwrap();
+    engine.persist(cfg).unwrap();
+    simulate_legacy_journal(&engine);
+    drop(engine);
+    fs::rename(&root, temp.path().join("Parked")).unwrap();
+    fs::create_dir(&root).unwrap();
+    let open = || Engine::open(&temp.path().join("config"), &temp.path().join("state")).unwrap();
+    let check = |engine: &mut Engine| {
+        for request in [undo.clone(), batch.clone()] {
+            let result = command(engine, request);
+            assert!(result["error"].as_str().unwrap().contains("старой записи"));
+            assert!(!root.join("note.txt").exists());
+            assert_eq!(fs::read(archive.join("note.txt")).unwrap(), b"original");
+        }
+    };
+    let mut engine = open();
+    check(&mut engine);
+    let mut cfg = engine.config.clone();
+    cfg.root = root.clone();
+    engine.persist(cfg).unwrap();
+    engine.scan_at(Instant::now()).unwrap();
+    assert!(source_binding(&engine.db, &root).unwrap().is_some());
+    drop(engine);
+    check(&mut open());
+}
+
+#[test]
+fn firefox_download_waits_for_the_completed_file_before_sorting() {
+    let (_temp, mut engine) = fixture();
+    engine.config.mode = "automatic".into();
+    let root = engine.config.root.clone();
+    let file = root.join("фото.лето.png");
+    let partial = root.join("фото.Abc_12-X.лето.png.part");
+    fs::write(&file, b"").unwrap();
+    fs::write(&partial, b"part").unwrap();
+    let now = Instant::now();
+    for secs in [0, 61, 180] {
+        engine.tick_at(now + Duration::from_secs(secs)).unwrap();
+        assert_eq!(engine.queue[0]["ready"], false);
+        assert!(file.is_file() && partial.is_file());
+        assert!(engine.history().unwrap().is_empty());
+    }
+    let preview = command(
+        &mut engine,
+        json!({"op":"test","condition":{"extensions":["png"],"pattern":""}}),
+    );
+    assert_eq!(preview["matches"], json!([]));
+    fs::write(&partial, b"complete").unwrap();
+    fs::rename(partial, &file).unwrap();
+    for secs in [181, 240] {
+        engine.tick_at(now + Duration::from_secs(secs)).unwrap();
+        assert!(file.exists());
+    }
+    engine.tick_at(now + Duration::from_secs(241)).unwrap();
+    assert_eq!(engine.history().unwrap().len(), 1);
+    assert_eq!(
+        fs::read(root.join("Картинки/фото.лето.png")).unwrap(),
+        b"complete"
+    );
+    assert_eq!(fs::read_dir(root.join("Картинки")).unwrap().count(), 1);
+}
+
+#[test]
+fn late_firefox_and_direct_markers_block_moves_and_trash() {
+    for (name, partial, data) in [
+        ("archive.tar.gz", "archive.Abc_12-X.tar.gz.part", ""),
+        ("download", "download.7nO8a9BC.part", ""),
+        ("photo.png", "photo.png.part", "partial data"),
+    ] {
+        let (_temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let file = root.join(name);
+        fs::write(&file, data).unwrap();
+        let token = ready(&mut engine);
+        let plan = engine
+            .plan_group(&token, "Sorted", &mut HashSet::new(), false)
+            .unwrap();
+        fs::write(root.join(partial), b"more").unwrap();
+        assert!(engine.trash_selection(&[token]).is_err());
+        let batch = engine.new_batch().unwrap();
+        assert!(engine.execute_groups(&[plan], batch).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+        assert!(!root.join("Sorted").exists());
+    }
+}
+
+#[test]
+fn unrelated_partial_names_do_not_block_finished_or_unrelated_files() {
+    let (_temp, mut engine) = fixture();
+    let root = engine.config.root.clone();
+    fs::write(root.join("photo.png"), b"").unwrap();
+    fs::write(root.join("photo.short.png.part"), b"other").unwrap();
+    fs::write(root.join("photo.abcdefgh.jpg.part"), b"other").unwrap();
+    fs::write(root.join("archive.zip"), b"saved").unwrap();
+    fs::write(root.join("archive.20260101.zip.part"), b"other").unwrap();
+    ready(&mut engine);
+    assert_eq!(engine.queue.len(), 2);
+    assert!(engine.queue.iter().all(|row| row["ready"] == true));
+    assert!(!has_download_marker(&root.join("photo.png")));
 }
 
 #[test]

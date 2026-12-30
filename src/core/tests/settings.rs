@@ -88,6 +88,62 @@ fn failed_import_keeps_original_backlog_and_settings() {
 }
 
 #[test]
+fn import_rolls_back_backlog_on_settings_write_or_database_commit_failure() {
+    for fail_write in [true, false] {
+        let (temp, mut engine) = fixture();
+        let root = engine.config.root.clone();
+        let mut cfg = engine.config.clone();
+        cfg.only_new = true;
+        fs::write(root.join("old.png"), b"old").unwrap();
+        engine.persist(cfg.clone()).unwrap();
+        fs::write(root.join("new.png"), b"new").unwrap();
+        let path = temp.path().join("import.json");
+        cfg.theme = "dark".into();
+        fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let settings = engine.config_path.clone();
+        let prior = fs::read(&settings).unwrap();
+        let backup = temp.path().join("prior.json");
+        if fail_write {
+            // Force the atomic rename to fail even when tests run as root.
+            fs::rename(&settings, &backup).unwrap();
+            fs::create_dir(&settings).unwrap();
+        } else {
+            // A deferred constraint fails after the settings file was written.
+            engine
+                .db
+                .execute_batch(
+                    "PRAGMA foreign_keys=ON;
+                 CREATE TABLE reject_commit(
+                     missing INTEGER REFERENCES batches(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER reject_baseline AFTER INSERT ON existing_files
+                     BEGIN INSERT INTO reject_commit VALUES(-1); END;",
+                )
+                .unwrap();
+        }
+        let response = command(&mut engine, json!({"op":"import","path":path}));
+        assert_ne!(response["error"], "");
+        assert_ne!(engine.config.theme, "dark");
+        if fail_write {
+            fs::remove_dir(&settings).unwrap();
+            fs::rename(backup, &settings).unwrap();
+        }
+        assert_eq!(fs::read(&settings).unwrap(), prior);
+        drop(engine);
+        let mut engine =
+            Engine::open(&temp.path().join("config"), &temp.path().join("state")).unwrap();
+        assert_eq!(
+            command(&mut engine, json!({"op":"set_mode","mode":"automatic"}))["error"],
+            ""
+        );
+        engine
+            .tick_at(Instant::now() + Duration::from_secs(61))
+            .unwrap();
+        assert!(root.join("old.png").is_file());
+        assert!(root.join("Картинки/new.png").is_file());
+    }
+}
+
+#[test]
 fn absolute_category_within_main_stays_fixed_for_a_second_source() {
     let (temp, mut engine) = fixture();
     let main = engine.config.root.clone();

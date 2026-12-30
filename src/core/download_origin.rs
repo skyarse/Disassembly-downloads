@@ -546,7 +546,7 @@ fn write_xattr(path: &Path, name: &str, value: &str) {
     }
 }
 
-fn read_xattr(path: &Path, name: &str) -> Option<String> {
+fn read_xattr_text(path: &Path, name: &str) -> Option<String> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let c_name = CString::new(name).ok()?;
     let size = unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
@@ -566,8 +566,11 @@ fn read_xattr(path: &Path, name: &str) -> Option<String> {
         return None;
     }
     buf.truncate(read as usize);
-    String::from_utf8(buf)
-        .ok()
+    String::from_utf8(buf).ok()
+}
+
+fn read_url_xattr(path: &Path, name: &str) -> Option<String> {
+    read_xattr_text(path, name)
         .map(|value| web_url(&value))
         .filter(|value| !value.is_empty())
 }
@@ -1011,7 +1014,7 @@ fn lookup(db: &Connection, path: &Path, as_page: bool) -> Result<String> {
         } else {
             "user.xdg.origin.url"
         };
-        if let Some(fallback) = read_xattr(path, attr) {
+        if let Some(fallback) = read_url_xattr(path, attr) {
             urls.push(fallback);
         }
     }
@@ -1152,34 +1155,48 @@ mod tests {
     }
 
     #[test]
-    fn dolphin_links_survive_cross_device_moves_and_undo_for_files_and_bundles() {
+    fn dolphin_metadata_survives_cross_device_moves_and_undo_for_files_and_bundles() {
         let temp = tempfile::tempdir().unwrap();
         let other = crate::core::tests::other_device();
         let engine =
             crate::core::Engine::open(&temp.path().join("cfg"), &temp.path().join("state"))
                 .unwrap();
+        engine.source_entries(temp.path()).unwrap();
         let attributes = [
+            ("user.xdg.tags", "избранное,важное"),
+            ("user.xdg.comment", "Проверить позже"),
+            ("user.baloo.rating", "8"),
             ("user.xdg.origin.url", "https://example.test/download"),
             ("user.xdg.referrer.url", "https://example.test/page"),
         ];
         for (id, name) in [(1, "picture.png"), (2, "Game")] {
             let from = temp.path().join(name);
             let to = other.path().join(name);
-            let inside = |path: &Path| {
+            let entries = |path: &Path| {
+                let mut paths = vec![path.to_owned()];
                 if id == 2 {
-                    path.join("data.bin")
-                } else {
-                    path.to_owned()
+                    paths.push(path.join("sub"));
+                    paths.push(path.join("sub/data.bin"));
+                }
+                paths
+            };
+            let check = |root: &Path| {
+                for path in entries(root) {
+                    for (key, value) in attributes {
+                        assert_eq!(read_xattr_text(&path, key).as_deref(), Some(value));
+                    }
                 }
             };
             if id == 2 {
-                fs::create_dir(&from).unwrap();
+                fs::create_dir_all(from.join("sub")).unwrap();
             }
-            fs::write(inside(&from), b"payload").unwrap();
-            for (key, value) in attributes {
-                write_xattr(&inside(&from), key, value);
-                assert_eq!(read_xattr(&inside(&from), key).as_deref(), Some(value));
+            fs::write(entries(&from).last().unwrap(), b"payload").unwrap();
+            for path in entries(&from) {
+                for (key, value) in attributes {
+                    write_xattr(&path, key, value);
+                }
             }
+            check(&from);
             let initial = Snapshot::read(&from).unwrap();
             let moved = engine
                 .transfer(
@@ -1192,16 +1209,12 @@ mod tests {
                 )
                 .unwrap();
             moved.verify(&to).unwrap();
-            for (key, value) in attributes {
-                assert_eq!(read_xattr(&inside(&to), key).as_deref(), Some(value));
-            }
+            check(&to);
             let restored = engine
                 .transfer(id, "undo", &to, &from, &moved, initial.stamp.dev)
                 .unwrap();
             restored.verify(&from).unwrap();
-            for (key, value) in attributes {
-                assert_eq!(read_xattr(&inside(&from), key).as_deref(), Some(value));
-            }
+            check(&from);
         }
     }
 

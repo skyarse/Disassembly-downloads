@@ -900,47 +900,78 @@ fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
-fn aria2_marker(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("aria2"))
-}
-fn browser_marker(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ["part", "crdownload", "partial", "download"]
+
+const BROWSER_MARKERS: [&str; 4] = ["part", "crdownload", "partial", "download"];
+
+fn firefox_placeholder(marker: &Path) -> Option<PathBuf> {
+    // Firefox inserts eight base64url characters before the first extension,
+    // including for compound names like archive.Abc_12-X.tar.gz.part.
+    let name = marker.file_stem()?.as_bytes();
+    let dot = name.iter().position(|b| *b == b'.')?;
+    let end = dot + 1 + 8;
+    let token = name.get(dot + 1..end)?;
+    if name.get(end).is_some_and(|b| *b != b'.')
+        || !token
             .iter()
-            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-    })
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let plain = [&name[..dot], &name[end..]].concat();
+    let target = marker.with_file_name(OsString::from_vec(plain));
+    // A name like archive.20260101.zip.part may also be unrelated to an
+    // existing, non-empty archive.zip.
+    fs::symlink_metadata(&target)
+        .is_ok_and(|m| m.is_file() && m.len() == 0)
+        .then_some(target)
 }
+
+fn marker_targets(path: &Path) -> impl Iterator<Item = PathBuf> {
+    let extension = path.extension().unwrap_or_default();
+    let direct = extension.eq_ignore_ascii_case("aria2")
+        || BROWSER_MARKERS
+            .iter()
+            .any(|suffix| extension.eq_ignore_ascii_case(suffix));
+    let placeholder = if extension.eq_ignore_ascii_case("part") {
+        firefox_placeholder(path)
+    } else {
+        None
+    };
+    direct
+        .then(|| path.with_extension(""))
+        .into_iter()
+        .chain(placeholder)
+}
+
 fn downloading_paths(paths: &[PathBuf]) -> HashSet<PathBuf> {
-    paths
-        .iter()
-        .filter(|path| {
-            aria2_marker(path)
-                || (browser_marker(path)
-                    && fs::symlink_metadata(path.with_extension(""))
-                        .is_ok_and(|m| m.is_file() && m.len() == 0))
-        })
-        .map(|path| path.with_extension(""))
-        .collect()
+    paths.iter().flat_map(|path| marker_targets(path)).collect()
 }
+
 fn has_download_marker(path: &Path) -> bool {
-    // Some downloaders reserve the final name with a zero-length placeholder.
+    // Only placeholders need a directory search for Firefox's random suffix.
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let Some(mut siblings) = path.parent().and_then(|p| fs::read_dir(p).ok()) else {
             return true;
         };
-        if siblings.any(|entry| match entry {
-            Ok(entry) => browser_marker(&entry.path()) && entry.path().with_extension("") == path,
+        return siblings.any(|entry| match entry {
+            Ok(entry) => marker_targets(&entry.path()).any(|target| target == path),
             Err(_) => true,
-        }) {
+        });
+    }
+    let mut name = bytes(path).to_owned();
+    name.push(b'.');
+    let start = name.len();
+    for extension in BROWSER_MARKERS {
+        name.truncate(start);
+        name.extend_from_slice(extension.as_bytes());
+        if present(Path::new(std::ffi::OsStr::from_bytes(&name))) {
             return true;
         }
     }
-    // At action time check every spelling accepted by the scanner without
+    // At action time check every spelling of .aria2 without
     // listing an entire downloads folder again for each selected file.
-    let mut name = bytes(path).to_owned();
-    name.extend_from_slice(b".aria2");
-    let start = name.len() - 5;
+    name.truncate(start);
+    name.extend_from_slice(b"aria2");
     (0..16).any(|mask| {
         for (index, letter) in b"aria".iter().enumerate() {
             name[start + index] = if mask & (1 << index) != 0 {
@@ -1176,6 +1207,11 @@ impl Engine {
             ("manual_only", "identity", "TEXT"),
             ("existing_files", "created_ns", "INTEGER"),
             ("batch_members", "original_folder", "TEXT"),
+            (
+                "source_folders",
+                "bound_after",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             if !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
@@ -1351,15 +1387,21 @@ impl Engine {
             config.mode = manual_mode();
         }
         config.setup_complete = true;
-        if !baselines.is_empty() {
-            // An unavailable source must not leave the other baselines half-replaced.
+        if baselines.is_empty() {
+            self.write_settings(&config)?;
+        } else {
+            // A failed settings write must also roll back every new-only baseline.
             let tx = self.db.unchecked_transaction()?;
             for root in baselines {
                 self.record_existing_files(&root)?;
             }
-            tx.commit()?;
+            self.write_settings(&config)?;
+            if let Err(error) = tx.commit() {
+                self.write_settings(&self.config)
+                    .with_context(|| error.to_string())?;
+                return Err(error.into());
+            }
         }
-        self.write_settings(&config)?;
         if self.config.root != config.root {
             self.observed.clear();
             self.snapshots.clear();
@@ -1553,8 +1595,10 @@ impl Engine {
             changed()
         );
         if saved.is_none() {
+            // Re-adding a path cannot identify the folder used by an earlier move.
             self.db.execute(
-                "INSERT INTO source_folders(root,identity) VALUES(?1,?2)",
+                "INSERT INTO source_folders(root,identity,bound_after)
+                 VALUES(?1,?2,(SELECT coalesce(max(id),0) FROM operations))",
                 params![bytes(root), identity],
             )?;
         }
@@ -2342,22 +2386,37 @@ impl Engine {
             .optional()?;
         let meta = fs::symlink_metadata(parent)?;
         let volume = volume_id(parent)?;
-        // Legacy entries may have a device number instead of a volume ID,
-        // and can only rely on the current binding to identify the folder.
-        let matches = match saved {
+        let (same_volume, folder) = match saved {
             Some((device, folder)) => {
                 let same_volume = device
                     .parse::<u64>()
                     .map_or_else(|_| device == volume, |dev| dev == meta.dev());
-                same_volume
-                    && folder.is_none_or(|identity| identity == mark_identity(&volume, &meta))
+                (same_volume, folder)
             }
-            None => meta.dev() == fallback_device,
+            None => (meta.dev() == fallback_device, None),
+        };
+        // A legacy move has no folder ID of its own. Only a binding that
+        // predates the move can establish where the file belongs.
+        let identity = match folder {
+            Some(identity) => identity,
+            None => self
+                .db
+                .query_row(
+                    "SELECT identity FROM source_folders WHERE root=?1 AND bound_after < ?2",
+                    params![bytes(parent), id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .context(crate::i18n::text(
+                    &self.config.language,
+                    "err.restore_folder_unknown",
+                ))?,
         };
         ensure!(
-            matches
+            same_volume
                 && meta.is_dir()
                 && parent.canonicalize()? == parent
+                && identity == mark_identity(&volume, &meta)
                 && source_matches(&self.db, parent, &volume)?,
             "{}",
             crate::i18n::text(&self.config.language, "err.restore_folder_changed")
@@ -3399,7 +3458,7 @@ mod tests {
             let source = PathBuf::from(source);
             let temporary = PathBuf::from(std::env::var_os("TRIAGE_TEST_LIMITED_TARGET").unwrap());
             let expected = Snapshot::read(&source).unwrap();
-            let error = payload::stage(&source, &temporary, &expected).unwrap_err();
+            let error = payload::stage(&source, &temporary, &expected, "en").unwrap_err();
             assert_eq!(
                 error
                     .downcast_ref::<std::io::Error>()
@@ -3652,6 +3711,7 @@ mod tests {
         let (_temp, mut engine) = fixture();
         let source = engine.config.root.join("a.png");
         fs::write(&source, b"data").unwrap();
+        engine.source_entries(&engine.config.root).unwrap();
         let snapshot = Snapshot::read(&source).unwrap();
         let target = safe_destination(&engine.config.root, Path::new("Картинки"), true)
             .unwrap()
@@ -4766,6 +4826,7 @@ mod tests {
         let out = root.join("out");
         fs::create_dir(&out).unwrap();
         let volume = volume_id(&root).unwrap();
+        engine.source_entries(&root).unwrap();
         let tx = engine.db.transaction().unwrap();
         for n in 1..=502 {
             let source = root.join(n.to_string());
