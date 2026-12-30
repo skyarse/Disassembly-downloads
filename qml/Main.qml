@@ -65,6 +65,7 @@ ApplicationWindow {
     property var pendingDecision: null
     property string queueSort: "name"
     property bool rootDirty: false
+    property int rootSaveRequest: -1
     property string notice: tr("notice.loading")
     property string themeChoice: "system"
     property string languageChoice: "system"
@@ -107,11 +108,7 @@ ApplicationWindow {
         return !query || (entry.source + " " + entry.destination).toLowerCase().includes(query)
     })
 
-    function isAutomaticCandidate(row) { return row.automatic && row.action === "move" && !row.manual_only }
-    function relativeFolder(root, folder) {
-        let prefix = root.endsWith("/") ? root : root + "/"
-        return folder.startsWith(prefix) ? folder.slice(prefix.length) : folder
-    }
+    function isAutomaticCandidate(row) { return row.automatic && row.action === "move" && !row.manual_only && !row.blocked }
     function destinationPath(root, folder) {
         return folder.startsWith("/") ? folder : (root.endsWith("/") ? root : root + "/") + folder
     }
@@ -217,10 +214,31 @@ ApplicationWindow {
         return changed ? result : values
     }
     function copy(value) { return JSON.parse(JSON.stringify(value)) }
-    function saveConfig(value) { value.theme = themeChoice; value.language = languageChoice; send({op: "save", config: value}) }
+    function saveConfig(value, confirmRoot) {
+        value.theme = themeChoice
+        value.language = languageChoice
+        if (send({op: "save", config: value, confirm_root: !!confirmRoot}) && confirmRoot)
+            rootSaveRequest = pendingRequest
+    }
     function localPath(url) { return decodeURIComponent(url.toString().replace(/^file:\/\//, "")) }
     function folderUrl(path) { return "file://" + path.split("/").map(encodeURIComponent).join("/") }
-    function target(row) { return destinations[row.id] !== undefined ? destinations[row.id] : row.destination }
+    function chosenCategory(row) {
+        let selection = destinations[row.id]
+        if (selection === undefined) return row.category_id || row.categoryId
+        return selection.categoryId
+    }
+    function target(row) {
+        let selection = destinations[row.id]
+        if (selection === undefined) return row.destination
+        if (selection.path !== undefined) return selection.path
+        let category = config.categories.find(c => c.id === selection.categoryId)
+        return category ? category.folder : ""
+    }
+    function setDestination(id, selection) {
+        let value = copy(destinations)
+        value[id] = selection
+        destinations = value
+    }
     function select(row, checked) {
         let value = copy(selected)
         if (checked) value[row.id] = true
@@ -246,7 +264,7 @@ ApplicationWindow {
     }
     function editRule(index, row) {
         ruleDialog.ruleIndex = index
-        ruleDialog.tested = index >= 0 && !!row
+        ruleDialog.tested = index >= 0 && !!row && (!row.source || sourcePaths.includes(row.source))
         ruleDialog.awaitingTest = false
         ruleDialog.matchesText = ""
         ruleName.text = row ? row.name : ""
@@ -282,16 +300,15 @@ ApplicationWindow {
     function ruleFromDecision(row) {
         let folder = target(row)
         let source = row.source || config.root
-        let relative = relativeFolder(source, folder)
-        let explicitCatId = (destinations[row.id] === undefined && row.category_id) ? row.category_id : row.categoryId
-        let category = config.categories.find(c => (explicitCatId && c.id === explicitCatId) || c.folder === folder || c.folder === relative)
+        let explicitCatId = chosenCategory(row)
+        let category = config.categories.find(c => explicitCatId ? c.id === explicitCatId : c.folder === folder)
         if (!category) {
             let categoryId = "category-" + Date.now()
-            pendingDecision = {name: row.name, destination: relative, source: source, origin_host: row.origin_host || "", categoryId: categoryId}
+            pendingDecision = {name: row.name, destination: folder, source: source, origin_host: row.origin_host || "", categoryId: categoryId}
             categoryDialog.categoryIndex = -1
             categoryDialog.categoryId = categoryId
-            categoryName.text = relative.split("/").filter(x => x.length).pop() || ""
-            categoryFolder.text = relative
+            categoryName.text = basename(folder)
+            categoryFolder.text = folder
             categoryDialog.open()
             return
         }
@@ -545,10 +562,13 @@ ApplicationWindow {
                 lastHistoryJson = historyJson
                 historyData = response.history || []
             }
-            if (!rootDirty || (response.operation === "save" && !response.error)) { rootField.text = response.config.root; rootDirty = false }
+            if (!rootDirty || (requested && !response.error && (response.request_id === rootSaveRequest || response.operation === "import"))) {
+                rootField.text = response.config.root
+                rootDirty = false
+            }
             themeChoice = response.config.theme || "system"
             languageChoice = response.config.language || "system"
-            destinations = keepValid(destinations, response.queue || [])
+            destinations = response.operation === "import" && !response.error ? {} : keepValid(destinations, response.queue || [])
         }
         if (response.error) notice = response.error
         else if (response.source_errors && response.source_errors.length) notice = tr("notice.check_failed", {errors: response.source_errors.join("; ")})
@@ -613,7 +633,7 @@ ApplicationWindow {
             else if (folderPurpose === "directory") send({op: "add_directory", path: path})
             else if (folderPurpose === "duplicates") send({op: "find_duplicates", path: path, id: folderToken})
             else if (folderPurpose === "bundle") confirmMove(bundleRows, path)
-            else { let value = copy(destinations); value[folderToken] = path; destinations = value }
+            else setDestination(folderToken, {path: path})
         }
     }
     FileDialog { id: importFile; title: tr("dialog.import.title"); nameFilters: [tr("dialog.json_filter")]; onAccepted: importConfirm.open() }
@@ -951,6 +971,7 @@ ApplicationWindow {
                             id: nav
                             required property var modelData
                             required property int index
+                            enabled: !appState.first_run || index === 4
                             Layout.fillWidth: true
                             implicitHeight: 46
                             leftPadding: 12
@@ -1092,7 +1113,7 @@ ApplicationWindow {
                                         spacing: 5
                                         Copy { text: modelData.name; font.bold: true; Layout.fillWidth: true; elide: Text.ElideMiddle }
                                         Small { text: "→ " + modelData.planned_name; visible: !!(modelData.planned_name || "").length && modelData.planned_name !== modelData.name; color: window.success; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
-                                        Small { text: modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap }
+                                        Small { text: modelData.reason; color: modelData.blocked ? window.danger : window.muted; Layout.fillWidth: true; wrapMode: Text.Wrap }
                                         Small { text: tr("queue.origin", {host: modelData.origin_host}); visible: !!(modelData.origin_host || "").length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: (modelData.companions || []).join(", "); visible: !!(modelData.companions || []).length; Layout.fillWidth: true; elide: Text.ElideRight; maximumLineCount: 1 }
                                         Small { text: modelData.source; visible: additionalSources.length > 0; Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
@@ -1108,17 +1129,12 @@ ApplicationWindow {
                                         model: config.categories
                                         textRole: "name"
                                         currentIndex: {
-                                            let dest = target(modelData)
-                                            let exact = config.categories.findIndex(category => category.folder === dest)
-                                            if (exact >= 0) return exact
-                                            if (destinations[modelData.id] === undefined && modelData.category_id) {
-                                                return config.categories.findIndex(category => category.id === modelData.category_id)
-                                            }
-                                            return -1
+                                            let id = chosenCategory(modelData)
+                                            return config.categories.findIndex(category => id ? category.id === id : category.folder === target(modelData))
                                         }
                                         displayText: currentIndex >= 0 ? config.categories[currentIndex].name : tr("queue.choose_category")
                                         enabled: !busy
-                                        onActivated: { let value = copy(destinations); value[modelData.id] = config.categories[currentIndex].folder; destinations = value }
+                                        onActivated: setDestination(modelData.id, {categoryId: config.categories[currentIndex].id})
                                     }
                                     Small { text: target(modelData) ? destinationPath(modelData.source, target(modelData)) : tr("queue.no_destination"); Layout.fillWidth: true; elide: Text.ElideMiddle; maximumLineCount: 1 }
                                     ActionButton { text: tr("queue.other_folder"); enabled: !busy; onClicked: chooseFolder("target", modelData.id, modelData.source) }
@@ -1310,13 +1326,13 @@ ApplicationWindow {
                                     spacing: 10
                                     Input { id: rootField; objectName: "rootField"; enabled: !busy; Layout.fillWidth: true; Layout.minimumWidth: 160; placeholderText: tr("settings.folder_placeholder"); onTextEdited: rootDirty = true; onAccepted: if (saveRootButton.enabled) saveRootButton.clicked(); Accessible.name: tr("settings.folder_title") }
                                     ActionButton { id: chooseRootButton; objectName: "chooseRootButton"; text: tr("app.choose"); enabled: !busy; onClicked: chooseFolder("root", "") }
-                                    ActionButton { id: saveRootButton; objectName: "saveRootButton"; text: tr("app.save"); primary: true; enabled: !busy && rootField.text.trim().length > 0; onClicked: { let value = copy(config); value.root = rootField.text.trim(); saveConfig(value) } }
+                                    ActionButton { id: saveRootButton; objectName: "saveRootButton"; text: tr("app.save"); primary: true; enabled: !busy && rootField.text.trim().length > 0; onClicked: { let value = copy(config); value.root = rootField.text.trim(); saveConfig(value, true) } }
                                 }
                                 Small { visible: rootDirty; text: tr("settings.unsaved_folder"); color: window.accent; Layout.fillWidth: true }
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Check { text: tr("settings.auto_sort"); enabled: !busy && !appState.first_run; checked: config.root_automatic; onToggled: updateSource(-1, "root_automatic", checked) }
-                                    Check { text: tr("settings.only_new_long"); enabled: !busy && !appState.first_run; checked: !!config.only_new; onToggled: updateSource(-1, "only_new", checked) }
+                                    Check { text: tr("settings.auto_sort"); enabled: !busy && !appState.first_run && !rootDirty; checked: config.root_automatic; onToggled: updateSource(-1, "root_automatic", checked) }
+                                    Check { text: tr("settings.only_new_long"); enabled: !busy && !appState.first_run && !rootDirty; checked: !!config.only_new; onToggled: updateSource(-1, "only_new", checked) }
                                 }
                                 Small { text: tr("settings.external_hint"); Layout.fillWidth: true }
                             }
@@ -1437,6 +1453,7 @@ ApplicationWindow {
                             }
                             Card {
                                 Layout.fillWidth: true
+                                enabled: !appState.first_run
                                 RowLayout { Layout.fillWidth: true; ColumnLayout { Layout.fillWidth: true; spacing: 6; Heading { text: tr("settings.exclusions_title") } Small { text: tr("settings.exclusions_hint"); Layout.fillWidth: true } } ActionButton { text: tr("settings.exclusions_add"); enabled: !busy; onClicked: { exclusionDialog.exclusionIndex = -1; exclusionExt.text = ""; exclusionPattern.text = ""; exclusionDomain.text = ""; exclusionDialog.open() } } }
                                 Repeater {
                                     model: config.exclusions
@@ -1508,7 +1525,28 @@ ApplicationWindow {
                 if (receivedReplies < previousReplies + 2) return
                 console.log("BRIDGE_REPEAT_READY")
                 tabs.currentIndex = 4
+                if (!first) {
+                    // A category save must update an existing choice without losing a folder draft.
+                    rootField.text = config.root + "/Draft"
+                    rootDirty = true
+                    setDestination(queueRows[0].id, {categoryId: config.categories[1].id})
+                    setDestination(queueRows[1].id, {path: config.root + "/Explicit"})
+                    let edited = copy(config)
+                    edited.categories[1].folder = "Renamed"
+                    saveConfig(edited)
+                }
             } else if (step === 2) {
+                if (!first) {
+                    if (!rootDirty || rootField.text !== config.root + "/Draft" || target(queueRows[0]) !== "Renamed" || target(queueRows[1]) !== config.root + "/Explicit") {
+                        console.error("UI_SMOKE_FAILED draft_or_category"); Qt.quit(); return
+                    }
+                    if (isAutomaticCandidate({automatic: true, action: "move", blocked: true})) {
+                        console.error("UI_SMOKE_FAILED blocked_file"); Qt.quit(); return
+                    }
+                    destinations = ({})
+                    rootField.text = config.root
+                    rootDirty = false
+                }
                 if (!checkRootGeometry() || !chooseRootButton.enabled || !saveRootButton.enabled) { console.error("UI_SMOKE_FAILED root_controls"); Qt.quit(); return }
                 console.log("UI_LAYOUT_READY width=" + window.width)
                 if (!first) { editRule(0, config.rules[0]); ruleCategory.popup.open() }
