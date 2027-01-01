@@ -7,6 +7,7 @@ export PYTHONDONTWRITEBYTECODE=1
 SHELLCHECK_OPTS='--severity=warning' actionlint -ignore '^label "ubuntu-26\.04" is unknown\.'
 
 python3 -m unittest discover -s tests -p test_sync_only.py
+python3 -m unittest discover -s tests -p test_release_extension.py
 
 # Resolve the toolchain and native libraries even when Git starts in a plain shell.
 runner=()

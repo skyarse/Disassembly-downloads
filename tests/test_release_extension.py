@@ -1,0 +1,61 @@
+"""Verify the signed extension handoff without contacting GitHub or Mozilla."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/prepare-extension.sh"
+
+
+class ReleaseExtension(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = dict(PATH=os.environ["PATH"], GITHUB_REF="refs/heads/main",
+                        GITHUB_SHA="a" * 40, RELEASE_VERSION="1.2.3", GITHUB_OUTPUT="out")
+        (self.root / "dist").mkdir()
+        (self.root / "assets").mkdir()
+
+    def prepare(self):
+        script = """
+        gh() {
+            case "$2" in
+                view) cat draft.json ;;
+                download) cp assets/* dist/ ;;
+                *) exit 2 ;;
+            esac
+        }
+        source "$1"
+        """
+        return subprocess.run(["bash", "-c", script, "test", SCRIPT], cwd=self.root,
+                              env=self.env, capture_output=True)
+
+    def test_optional_extension_absent(self):
+        self.assertEqual(self.prepare().returncode, 0)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_draft_reuse_requires_matching_update_hash(self):
+        name = "downloads-triage-firefox.xpi"
+        (self.root / "draft.json").write_text(json.dumps({
+            "isDraft": True, "targetCommitish": self.env["GITHUB_SHA"], "assets": [{"name": name}]
+        }))
+        payload = self.root / "assets" / name
+        payload.write_bytes(b"signed")
+        digest = hashlib.sha256(payload.read_bytes()).hexdigest()
+        (payload.parent / "updates.json").write_text(json.dumps({"addons": {
+            "download-origins@downloads-triage.skyarse.net": {
+                "updates": [{"update_hash": f"sha256:{digest}"}]
+            }
+        }}))
+        payload.write_bytes(b"changed")
+        self.assertNotEqual(self.prepare().returncode, 0)
+        self.assertFalse((self.root / "out").exists())
+        payload.write_bytes(b"signed")
+        result = self.prepare()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "out").read_text().strip(),
+                         "artifact=downloads-triage-xpi-" + self.env["GITHUB_SHA"])
