@@ -8,11 +8,17 @@ SHELLCHECK_OPTS='--severity=warning' actionlint -ignore '^label "ubuntu-26\.04" 
 
 python3 -m unittest discover -s tests -p test_sync_only.py
 
+# Resolve the toolchain and native libraries even when Git starts in a plain shell.
+runner=()
+if command -v utaru-dev >/dev/null; then
+    runner=(utaru-dev)
+fi
+
 export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-cargo build --locked
+"${runner[@]}" cargo fmt --all -- --check
+"${runner[@]}" cargo clippy --locked --all-targets -- -D warnings
+"${runner[@]}" cargo test --locked
+"${runner[@]}" cargo build --locked
 
 node --test tests/browser-extension.test.js
 bash scripts/package-extension.sh --lint
