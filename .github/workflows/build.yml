@@ -87,6 +87,8 @@ jobs:
           cargo metadata --locked --format-version=1 > /dev/null
       - name: Test release filtering
         run: python3 -m unittest discover -s tests -p test_sync_only.py
+      - name: Test AppImage tool download policy
+        run: python3 -m unittest discover -s tests -p test_fetch_tools.py
       - name: Test file operations
         run: cargo test --locked
       - name: Test download source extension

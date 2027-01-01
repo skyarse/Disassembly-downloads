@@ -8,6 +8,7 @@ SHELLCHECK_OPTS='--severity=warning' actionlint -ignore '^label "ubuntu-26\.04" 
 
 python3 -m unittest discover -s tests -p test_sync_only.py
 python3 -m unittest discover -s tests -p test_release_extension.py
+python3 -m unittest discover -s tests -p test_fetch_tools.py
 
 # Resolve the toolchain and native libraries even when Git starts in a plain shell.
 runner=()

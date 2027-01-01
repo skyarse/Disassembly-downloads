@@ -5,21 +5,21 @@ import pathlib
 import urllib.request
 
 PINNED_SHA256 = {
-    "linuxdeploy-x86_64.AppImage": "36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1",
+    "linuxdeploy-x86_64.AppImage": "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d",
     "linuxdeploy-plugin-qt-x86_64.AppImage": "cfc1055b2b9dbc08412b579f20990b7b41a17b61beaa5847dc9477c96c9e9617",
 }
 
 tools = pathlib.Path("tools")
 records = {}
-for repository, name in [
-    ("linuxdeploy/linuxdeploy", "linuxdeploy-x86_64.AppImage"),
-    ("linuxdeploy/linuxdeploy-plugin-qt", "linuxdeploy-plugin-qt-x86_64.AppImage"),
+for repository, tag, name in [
+    ("linuxdeploy/linuxdeploy", "1-alpha-20251107-1", "linuxdeploy-x86_64.AppImage"),
+    ("linuxdeploy/linuxdeploy-plugin-qt", "continuous", "linuxdeploy-plugin-qt-x86_64.AppImage"),
 ]:
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "downloads-triage-build"}
     if os.environ.get("GH_TOKEN"):
         headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
     request = urllib.request.Request(
-        f"https://api.github.com/repos/{repository}/releases/tags/continuous",
+        f"https://api.github.com/repos/{repository}/releases/tags/{tag}",
         headers=headers,
     )
     with urllib.request.urlopen(request) as response:
