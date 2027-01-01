@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -59,3 +60,9 @@ class ReleaseExtension(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "out").read_text().strip(),
                          "artifact=downloads-triage-xpi-" + self.env["GITHUB_SHA"])
+
+    def test_trivy_workflow_and_publication_guard_share_the_same_revision(self):
+        workflow = (SCRIPT.parents[1] / ".github/workflows/build.yml").read_text()
+        pins = re.findall(r"skyarse/ci-workflows/\.github/(?:workflows/trivy\.yml|actions/trivy)@([a-f0-9]{40})", workflow)
+        self.assertEqual(len(pins), 2)
+        self.assertEqual(pins[0], pins[1], "Update the scanner and publisher together")
