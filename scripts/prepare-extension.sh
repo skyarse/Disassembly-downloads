@@ -14,6 +14,9 @@ if [[ -n "$draft" ]] && jq -e --arg sha "$GITHUB_SHA" \
     gh release download "$tag" --dir dist --pattern 'downloads-triage-firefox.xpi' --pattern 'updates.json'
 elif [[ -n "${AMO_JWT_ISSUER:-}" && -n "${AMO_JWT_SECRET:-}" ]]; then
     bash scripts/package-extension.sh
+elif [[ "${GITHUB_REPOSITORY:-}" == "skyarse/Disassembly-downloads" ]]; then
+    echo "::error::Firefox signing credentials are required for an official release." >&2
+    exit 1
 else
     echo "No signed Firefox package configured."
     exit 0

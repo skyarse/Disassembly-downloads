@@ -39,7 +39,24 @@ class ReleaseExtension(unittest.TestCase):
         self.assertEqual(self.prepare().returncode, 0)
         self.assertFalse((self.root / "out").exists())
 
+    def test_official_release_requires_both_signing_parameters(self):
+        self.env["GITHUB_REPOSITORY"] = "skyarse/Disassembly-downloads"
+        for issuer, secret in [("", ""), ("fixture", ""), ("", "fixture")]:
+            with self.subTest(issuer=issuer, secret=secret):
+                self.env.update(AMO_JWT_ISSUER=issuer, AMO_JWT_SECRET=secret)
+                result = self.prepare()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"Firefox signing credentials", result.stderr)
+                self.assertFalse((self.root / "out").exists())
+
+    def test_already_published_release_needs_no_signing_parameters(self):
+        self.env["GITHUB_REPOSITORY"] = "skyarse/Disassembly-downloads"
+        (self.root / "draft.json").write_text(json.dumps({"isDraft": False}))
+        self.assertEqual(self.prepare().returncode, 0)
+        self.assertFalse((self.root / "out").exists())
+
     def test_draft_reuse_requires_matching_update_hash(self):
+        self.env["GITHUB_REPOSITORY"] = "skyarse/Disassembly-downloads"
         name = "downloads-triage-firefox.xpi"
         (self.root / "draft.json").write_text(json.dumps({
             "isDraft": True, "targetCommitish": self.env["GITHUB_SHA"], "assets": [{"name": name}]

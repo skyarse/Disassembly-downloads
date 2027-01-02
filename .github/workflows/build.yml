@@ -16,7 +16,6 @@ jobs:
     timeout-minutes: 45
     outputs:
       release_version: ${{ steps.release.outputs.version }}
-      xpi_artifact: ${{ steps.extension.outputs.artifact }}
     env:
       QMAKE: /usr/bin/qmake6
       QT_VERSION_MAJOR: 6
@@ -158,12 +157,31 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  firefox:
+    name: Sign Firefox extension
+    needs: linux
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.linux.outputs.release_version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      xpi_artifact: ${{ steps.extension.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prepare the signed Firefox package for Trivy
         id: extension
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.linux.outputs.release_version }}
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: bash scripts/prepare-extension.sh
@@ -176,29 +194,25 @@ jobs:
             dist/downloads-triage-firefox.xpi
             dist/updates.json
           if-no-files-found: error
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            target
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
   security:
-    needs: linux
+    needs: [linux, firefox]
+    if: >-
+      !cancelled() && needs.linux.result == 'success' &&
+      (needs.firefox.result == 'success' ||
+       (needs.firefox.result == 'skipped' && needs.linux.outputs.release_version == ''))
     permissions:
       contents: read
       security-events: write
-    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@d46b91cd7b1bcbd0db7476f2113a5d636cb97352
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@96a4216e458103c6ef326a2234dbf0c73fa4dc57
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' }}
       appimage-artifact: downloads-triage-x86_64-${{ github.sha }}
       flatpak-artifact: downloads-triage-x86_64-${{ github.sha }}
-      xpi-artifact: ${{ needs.linux.outputs.xpi_artifact }}
+      xpi-artifact: ${{ needs.firefox.outputs.xpi_artifact }}
       sarif-category: downloads-triage
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.linux.outputs.release_version != ''
-    needs: [linux, security]
+    needs: [linux, firefox, security]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -213,13 +227,13 @@ jobs:
           name: downloads-triage-x86_64-${{ github.sha }}
           path: dist/
       - name: Download the scanned Firefox package
-        if: needs.linux.outputs.xpi_artifact != ''
+        if: needs.firefox.outputs.xpi_artifact != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.linux.outputs.xpi_artifact }}
+          name: ${{ needs.firefox.outputs.xpi_artifact }}
           path: dist/
       - name: Confirm the Trivy security check is current before publishing
-        uses: skyarse/ci-workflows/.github/actions/trivy@d46b91cd7b1bcbd0db7476f2113a5d636cb97352
+        uses: skyarse/ci-workflows/.github/actions/trivy@96a4216e458103c6ef326a2234dbf0c73fa4dc57
         with:
           phase: publish
           valid-until: ${{ needs.security.outputs.valid-until }}
