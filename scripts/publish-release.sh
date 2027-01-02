@@ -2,6 +2,8 @@
 set -euo pipefail
 
 test "$GITHUB_REF" = refs/heads/main
+[[ "${TRIVY_VALID_UNTIL:-}" =~ ^[0-9]+$ ]]
+test "$(date +%s)" -lt "$TRIVY_VALID_UNTIL"
 [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 read -r _ first_parent second_parent _ < <(git rev-list --parents -n 1 HEAD)
@@ -37,15 +39,7 @@ assets=(
     dist/screenshot.png
 )
 
-if [[ -n "${AMO_JWT_ISSUER:-}" && -n "${AMO_JWT_SECRET:-}" ]]; then
-    if [[ "$draft_exists" == true ]] && gh release view "$tag" --json assets --jq '.assets[].name' | grep -qx 'downloads-triage-firefox.xpi'; then
-        gh release download "$tag" --dir dist --clobber \
-            --pattern 'downloads-triage-firefox.xpi' \
-            --pattern 'updates.json'
-    else
-        bash scripts/package-extension.sh
-    fi
-    test -f dist/downloads-triage-firefox.xpi
+if [[ -f dist/downloads-triage-firefox.xpi ]]; then
     test -f dist/updates.json
     (
         cd dist
@@ -69,4 +63,8 @@ notes=()
 if [[ -f "scripts/release-notes/$tag.md" ]]; then
     notes=(--notes-file "scripts/release-notes/$tag.md")
 fi
+# A resumed draft must contain only the assets from this verified run.
+remote=$(gh release view "$tag" --json assets --jq '.assets[].name')
+diff -u <(printf '%s\n' "${assets[@]##*/}" | sort) <(printf '%s\n' "$remote" | sort)
+test "$(date +%s)" -lt "$TRIVY_VALID_UNTIL"
 gh release edit "$tag" --draft=false --latest "${notes[@]}"
